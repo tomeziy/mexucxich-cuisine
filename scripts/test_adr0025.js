@@ -261,6 +261,29 @@ const PROJECT_ROOT = path.resolve(__dirname, '..');
     'StoreContext must guard tombstone confirmation on cloudCustomersOk, skip unknown products in applyStockAdjustments, and protect newer dirty epochs from stale async clears'
   );
 
+  // Mobile WebView 5MB quota protection & iOS bfcache pageshow refresh
+  const supaSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/services/supabase.ts'), 'utf8');
+  assert.ok(
+    storeSrc.includes('function purgeLegacyVaultStorage()') &&
+      storeSrc.includes('function safeLocalStorageSet(') &&
+      storeSrc.includes('purgeLegacyVaultStorage();'),
+    'StoreContext must purge legacy Vault keys and guard localStorage writes against QuotaExceededError'
+  );
+  const setOrdersIdx = storeSrc.indexOf('setOrders(repairedOrders);');
+  const saveOrdersIdx = storeSrc.indexOf('safeLocalStorageSet(STORAGE_KEYS.ORDERS, JSON.stringify(repairedOrders));');
+  assert.ok(
+    setOrdersIdx !== -1 && saveOrdersIdx !== -1 && setOrdersIdx < saveOrdersIdx,
+    'runPull must call setOrders(repairedOrders) before safeLocalStorageSet(STORAGE_KEYS.ORDERS, ...)'
+  );
+  assert.ok(
+    storeSrc.includes("window.addEventListener('pageshow', handlePageShow)"),
+    'StoreContext must trigger Cloud refresh on iOS pageshow bfcache restore'
+  );
+  assert.ok(
+    /saveSupabaseConfig\s*=[\s\S]*?try\s*\{[\s\S]*?localStorage\.setItem\(CLOUD_CONFIG_KEY/.test(supaSrc),
+    'supabase.ts saveSupabaseConfig must guard localStorage.setItem inside try/catch'
+  );
+
   console.log('PASS Block 4: Outbox & Cloud Tombstone Ledger regression guards verified.');
 }
 

@@ -94,7 +94,13 @@ let cachedClient: SupabaseClient | null = null;
 let cachedClientKey = '';
 
 export const saveSupabaseConfig = (config: CloudConfig): void => {
-  localStorage.setItem(CLOUD_CONFIG_KEY, JSON.stringify(config));
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(CLOUD_CONFIG_KEY, JSON.stringify(config));
+    }
+  } catch (e) {
+    console.warn('saveSupabaseConfig storage warning:', e);
+  }
   const nextKey = `${config.supabaseUrl}::${config.supabaseAnonKey}`;
   // Only reset singleton when URL or Anon Key actually changes; updating lastSyncedAt must preserve active JWT/Realtime
   if (cachedClientKey && cachedClientKey !== nextKey) {

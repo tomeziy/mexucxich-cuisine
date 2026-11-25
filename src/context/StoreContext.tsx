@@ -40,6 +40,7 @@ import {
   loadVaultSnapshot,
   listVaultBackups,
   EMERGENCY_VAULT_KEY,
+  DAILY_BACKUP_PREFIX,
 } from '../utils/vault';
 import {
   getSupabaseConfig,
@@ -373,6 +374,49 @@ function deduplicateProductsByName(list: Product[]): Product[] {
   return result;
 }
 
+/**
+ * Reclaim 2-4 MB of legacy pre-ADR-0025 Vault snapshots from localStorage so mobile WebViews
+ * (especially iOS Safari / Messenger in-app browser with 5 MB UTF-16 quota) never hit QuotaExceededError.
+ */
+function purgeLegacyVaultStorage(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(EMERGENCY_VAULT_KEY);
+    const legacyKeys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(DAILY_BACKUP_PREFIX)) {
+        legacyKeys.push(k);
+      }
+    }
+    for (const k of legacyKeys) {
+      localStorage.removeItem(k);
+    }
+  } catch {
+    // ignore storage access errors
+  }
+}
+
+/**
+ * Quota-safe localStorage writer. In Cloud-First POS, localStorage is strictly a read-through cache:
+ * a QuotaExceededError on iOS/mobile WebView must NEVER throw or abort live Cloud state updates.
+ */
+function safeLocalStorageSet(key: string, value: string): boolean {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch (err) {
+    purgeLegacyVaultStorage();
+    try {
+      localStorage.setItem(key, value);
+      return true;
+    } catch (retryErr) {
+      console.warn(`[Cloud POS Cache] Bỏ qua lưu cache localStorage cho "${key}" (đầy bộ nhớ trình duyệt):`, retryErr || err);
+      return false;
+    }
+  }
+}
+
 export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // Cloud Config state
   const [cloudConfig, setCloudConfig] = useState<CloudConfig>(getSupabaseConfig);
@@ -694,8 +738,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       recordDirtyEpochs('product', dirtyAddIds, epoch);
     }
     stateRef.current.products = nextProducts;
-    localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(nextProducts));
     setProducts(nextProducts);
+    safeLocalStorageSet(STORAGE_KEYS.PRODUCTS, JSON.stringify(nextProducts));
     refreshOutboxCount();
     return epoch;
   };
@@ -708,8 +752,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       recordDirtyEpochs('customer', dirtyAddIds, epoch);
     }
     stateRef.current.customers = nextCustomers;
-    localStorage.setItem(STORAGE_KEYS.CUSTOMERS, JSON.stringify(nextCustomers));
     setCustomers(nextCustomers);
+    safeLocalStorageSet(STORAGE_KEYS.CUSTOMERS, JSON.stringify(nextCustomers));
     refreshOutboxCount();
     return epoch;
   };
@@ -722,8 +766,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       recordDirtyEpochs('order', dirtyAddIds, epoch);
     }
     stateRef.current.orders = nextOrders;
-    localStorage.setItem(STORAGE_KEYS.ORDERS, JSON.stringify(nextOrders));
     setOrders(nextOrders);
+    safeLocalStorageSet(STORAGE_KEYS.ORDERS, JSON.stringify(nextOrders));
     refreshOutboxCount();
     return epoch;
   };
@@ -731,30 +775,33 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // Sync to localStorage
   useEffect(() => {
     if (!isAuthenticated && products.length === 0) return;
-    localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(products));
+    safeLocalStorageSet(STORAGE_KEYS.PRODUCTS, JSON.stringify(products));
   }, [products, isAuthenticated]);
 
   useEffect(() => {
     if (!isAuthenticated && customers.length === 0) return;
-    localStorage.setItem(STORAGE_KEYS.CUSTOMERS, JSON.stringify(customers));
+    safeLocalStorageSet(STORAGE_KEYS.CUSTOMERS, JSON.stringify(customers));
   }, [customers, isAuthenticated]);
 
   useEffect(() => {
     if (!isAuthenticated && orders.length === 0) return;
-    localStorage.setItem(STORAGE_KEYS.ORDERS, JSON.stringify(orders));
+    safeLocalStorageSet(STORAGE_KEYS.ORDERS, JSON.stringify(orders));
   }, [orders, isAuthenticated]);
 
   useEffect(() => {
     if (!isAuthenticated && debtPayments.length === 0) return;
-    localStorage.setItem(STORAGE_KEYS.DEBT_PAYMENTS, JSON.stringify(debtPayments));
+    safeLocalStorageSet(STORAGE_KEYS.DEBT_PAYMENTS, JSON.stringify(debtPayments));
   }, [debtPayments, isAuthenticated]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(receiptSettings));
+    safeLocalStorageSet(STORAGE_KEYS.SETTINGS, JSON.stringify(receiptSettings));
   }, [receiptSettings]);
 
   // One-time Sentinel local data integrity audit & ADR-0020 fused phone repair on boot
   useEffect(() => {
+    // Reclaim legacy pre-ADR-0025 Vault keys first so mobile WebViews never hit 5MB QuotaExceededError
+    purgeLegacyVaultStorage();
+
     const result = repairAndMigrateCustomers(stateRef.current.customers, stateRef.current.orders);
     let nextCustomers = result.repairedCustomers;
     let hasChanges = result.changesCount > 0;
@@ -770,8 +817,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       stateRef.current.orders = result.repairedOrders;
       setCustomers(nextCustomers);
       setOrders(result.repairedOrders);
-      localStorage.setItem(STORAGE_KEYS.CUSTOMERS, JSON.stringify(nextCustomers));
-      localStorage.setItem(STORAGE_KEYS.ORDERS, JSON.stringify(result.repairedOrders));
+      safeLocalStorageSet(STORAGE_KEYS.CUSTOMERS, JSON.stringify(nextCustomers));
+      safeLocalStorageSet(STORAGE_KEYS.ORDERS, JSON.stringify(result.repairedOrders));
 
       if (
         phoneRepair.changedCustomers.length > 0 &&
@@ -1127,21 +1174,23 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       stateRef.current.orders = repairedOrders;
       stateRef.current.debtPayments = effectivePullRes.debtPayments;
 
-      localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(reconciledProducts));
-      localStorage.setItem(STORAGE_KEYS.CUSTOMERS, JSON.stringify(finalPulledCustomers));
-      localStorage.setItem(STORAGE_KEYS.ORDERS, JSON.stringify(repairedOrders));
-      localStorage.setItem(STORAGE_KEYS.DEBT_PAYMENTS, JSON.stringify(effectivePullRes.debtPayments));
-
+      // Commit live Cloud data into React state BEFORE writing localStorage cache so a mobile
+      // QuotaExceededError can never abort state updates or freeze UI on stale cached counts.
       setProducts(reconciledProducts);
       setCustomers(finalPulledCustomers);
       setOrders(repairedOrders);
       setDebtPayments(effectivePullRes.debtPayments);
 
+      safeLocalStorageSet(STORAGE_KEYS.PRODUCTS, JSON.stringify(reconciledProducts));
+      safeLocalStorageSet(STORAGE_KEYS.CUSTOMERS, JSON.stringify(finalPulledCustomers));
+      safeLocalStorageSet(STORAGE_KEYS.ORDERS, JSON.stringify(repairedOrders));
+      safeLocalStorageSet(STORAGE_KEYS.DEBT_PAYMENTS, JSON.stringify(effectivePullRes.debtPayments));
+
       if (effectivePullRes.settings) {
         setReceiptSettings(prev => {
           const nextSettings = { ...prev, ...effectivePullRes.settings };
           stateRef.current.receiptSettings = nextSettings;
-          localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(nextSettings));
+          safeLocalStorageSet(STORAGE_KEYS.SETTINGS, JSON.stringify(nextSettings));
           return nextSettings;
         });
       }
@@ -1235,6 +1284,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       refreshCloud(true);
     };
 
+    const handlePageShow = () => {
+      refreshCloud(false);
+    };
+
     const handleOnline = () => {
       refreshCloud(false);
     };
@@ -1246,6 +1299,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }, 45000);
 
     window.addEventListener('focus', handleFocus);
+    window.addEventListener('pageshow', handlePageShow);
     window.addEventListener('online', handleOnline);
     document.addEventListener('visibilitychange', handleVisibility);
 
@@ -1267,6 +1321,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return () => {
       window.clearInterval(intervalId);
       window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('online', handleOnline);
       document.removeEventListener('visibilitychange', handleVisibility);
       if (realtimeTimer !== null) {
