@@ -18,7 +18,13 @@ import { QuickEditCustomerModal } from '../components/pos/QuickEditCustomerModal
 import { EditOrderModal } from '../components/pos/EditOrderModal';
 import { QuantityInput } from '../components/pos/QuantityInput';
 import { findToneTwinCustomers } from '../utils/customerSentinel';
-import { getAllCustomerAddresses, isAddressMatching } from '../utils/addressUtils';
+import {
+  getAllCustomerAddresses,
+  isAddressMatching,
+  formatMultiAddressesForReceipt,
+  formatCustomerDefaultReceiptAddress,
+  isAllAddressesSelected,
+} from '../utils/addressUtils';
 import {
   Search,
   Plus,
@@ -128,7 +134,7 @@ export const PosPage: React.FC = () => {
     if (selectedCustomer) {
       setDeliveryName(selectedCustomer.name || '');
       setDeliveryPhone(selectedCustomer.phone || '');
-      setDeliveryAddress(selectedCustomer.address || '');
+      setDeliveryAddress(formatCustomerDefaultReceiptAddress(selectedCustomer));
     }
   }, [selectedCustomerId]);
 
@@ -252,7 +258,7 @@ export const PosPage: React.FC = () => {
     if (selectedCustomer) {
       setDeliveryName(selectedCustomer.name || '');
       setDeliveryPhone(selectedCustomer.phone || '');
-      setDeliveryAddress(selectedCustomer.address || '');
+      setDeliveryAddress(formatCustomerDefaultReceiptAddress(selectedCustomer));
     }
   };
 
@@ -306,9 +312,7 @@ export const PosPage: React.FC = () => {
         ? deliveryPhone.trim()
         : selectedCustomer?.phone || selectedCustomer?.phone2 || '';
     const finalCustomerAddress =
-      orderType === 'delivery'
-        ? deliveryAddress.trim()
-        : selectedCustomer?.address || '';
+      deliveryAddress.trim() || formatCustomerDefaultReceiptAddress(selectedCustomer);
 
     if (orderType === 'delivery' && !finalCustomerPhone && !finalCustomerAddress) {
       if (!window.confirm('Đơn giao hàng chưa có SĐT hoặc địa chỉ người nhận. Bạn vẫn muốn tiếp tục?')) {
@@ -710,7 +714,7 @@ export const PosPage: React.FC = () => {
                       setSelectedCustomerId(cust.id);
                       setDeliveryName(cust.name || '');
                       setDeliveryPhone(cust.phone || cust.phone2 || '');
-                      setDeliveryAddress(cust.address || '');
+                      setDeliveryAddress(formatCustomerDefaultReceiptAddress(cust));
                     }}
                     onQuickAdd={(query, fieldType) => {
                       if (fieldType === 'phone') {
@@ -753,6 +757,51 @@ export const PosPage: React.FC = () => {
                   </div>
                 )}
 
+                {orderType !== 'delivery' && selectedCustomerAddresses.length > 1 && (
+                  <div className="p-2 bg-amber-50/70 rounded-xl border border-amber-200/80 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-1 flex-wrap">
+                      <span className="text-[10px] font-bold text-amber-900">
+                        Địa chỉ in trên bill:
+                      </span>
+                      <div className="flex items-center gap-1 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => setDeliveryAddress(formatMultiAddressesForReceipt(selectedCustomerAddresses))}
+                          className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold transition ${
+                            isAllAddressesSelected(deliveryAddress, selectedCustomerAddresses)
+                              ? 'bg-amber-500 text-white shadow-2xs'
+                              : 'bg-white hover:bg-amber-100 text-amber-800 border border-amber-300'
+                          }`}
+                          title="Hiện tất cả địa chỉ của khách trên bill"
+                        >
+                          Cả {selectedCustomerAddresses.length} đ/c
+                        </button>
+                        {selectedCustomerAddresses.map((addr, idx) => {
+                          const isActive = isAddressMatching(deliveryAddress, addr);
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => setDeliveryAddress(addr)}
+                              className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold transition ${
+                                isActive
+                                  ? 'bg-amber-500 text-white shadow-2xs'
+                                  : 'bg-white hover:bg-amber-100 text-amber-800 border border-amber-300'
+                              }`}
+                              title={`Chỉ chọn Đ/c ${idx + 1}: ${addr}`}
+                            >
+                              Đ/c {idx + 1}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="text-[11px] font-medium text-slate-700 bg-white border border-amber-200/80 rounded-lg px-2 py-1 whitespace-pre-line">
+                      {deliveryAddress}
+                    </div>
+                  </div>
+                )}
+
                 {/* ADR-0017: POS Live Collision Alert for Tone Twins */}
                 {toneTwins.length > 0 && (
                   <div className="bg-amber-50 border-2 border-amber-300 rounded-xl p-2.5 text-xs text-amber-900 shadow-xs space-y-1.5 animate-fadeIn">
@@ -785,7 +834,7 @@ export const PosPage: React.FC = () => {
                               setSelectedCustomerId(twin.id);
                               setDeliveryName(twin.name || '');
                               setDeliveryPhone(twin.phone || '');
-                              setDeliveryAddress(twin.address || '');
+                              setDeliveryAddress(formatCustomerDefaultReceiptAddress(twin));
                             }}
                             className="shrink-0 px-2 py-1 bg-amber-600 hover:bg-amber-700 active:scale-95 text-white font-bold rounded-md text-[10px] transition shadow-2xs"
                           >
@@ -848,13 +897,13 @@ export const PosPage: React.FC = () => {
                       {selectedCustomer &&
                         (deliveryName !== selectedCustomer.name ||
                           deliveryPhone !== (selectedCustomer.phone || '') ||
-                          deliveryAddress !== (selectedCustomer.address || '')) && (
+                          deliveryAddress !== formatCustomerDefaultReceiptAddress(selectedCustomer)) && (
                           <button
                             type="button"
                             onClick={() => {
                               setDeliveryName(selectedCustomer.name || '');
                               setDeliveryPhone(selectedCustomer.phone || '');
-                              setDeliveryAddress(selectedCustomer.address || '');
+                              setDeliveryAddress(formatCustomerDefaultReceiptAddress(selectedCustomer));
                             }}
                             className="text-[10px] text-amber-700 hover:text-amber-900 underline font-semibold"
                             title="Khôi phục lại tên, SĐT, địa chỉ theo hồ sơ gốc của khách"
@@ -929,6 +978,18 @@ export const PosPage: React.FC = () => {
                           </label>
                           {selectedCustomerAddresses.length > 1 && (
                             <div className="flex items-center gap-1 flex-wrap">
+                              <button
+                                type="button"
+                                onClick={() => setDeliveryAddress(formatMultiAddressesForReceipt(selectedCustomerAddresses))}
+                                className={`px-1.5 py-0.2 rounded text-[9.5px] font-bold transition ${
+                                  isAllAddressesSelected(deliveryAddress, selectedCustomerAddresses)
+                                    ? 'bg-amber-500 text-white shadow-2xs'
+                                    : 'bg-white hover:bg-amber-100 text-amber-800 border border-amber-300'
+                                }`}
+                                title="In tất cả địa chỉ của khách lên bill"
+                              >
+                                Cả {selectedCustomerAddresses.length} đ/c
+                              </button>
                               {selectedCustomerAddresses.map((addr, idx) => {
                                 const isActive = isAddressMatching(deliveryAddress, addr);
                                 return (
@@ -951,7 +1012,12 @@ export const PosPage: React.FC = () => {
                           )}
                         </div>
                         <textarea
-                          rows={2}
+                          rows={
+                            selectedCustomerAddresses.length > 1 &&
+                            isAllAddressesSelected(deliveryAddress, selectedCustomerAddresses)
+                              ? Math.min(4, selectedCustomerAddresses.length + 1)
+                              : 2
+                          }
                           value={deliveryAddress}
                           onChange={e => setDeliveryAddress(e.target.value)}
                           placeholder="Số nhà, ngõ, tên đường, quận..."
@@ -1343,7 +1409,7 @@ export const PosPage: React.FC = () => {
           setSelectedCustomerId(newCust.id);
           setDeliveryName(newCust.name || '');
           setDeliveryPhone(newCust.phone || newCust.phone2 || '');
-          setDeliveryAddress(newCust.address || '');
+          setDeliveryAddress(formatCustomerDefaultReceiptAddress(newCust));
         }}
       />
 
@@ -1355,7 +1421,7 @@ export const PosPage: React.FC = () => {
         onCustomerUpdated={updatedCust => {
           setDeliveryName(updatedCust.name || '');
           setDeliveryPhone(updatedCust.phone || updatedCust.phone2 || '');
-          setDeliveryAddress(updatedCust.address || '');
+          setDeliveryAddress(formatCustomerDefaultReceiptAddress(updatedCust));
         }}
       />
 
