@@ -148,7 +148,7 @@ export const ThermalReceipt: React.FC<ThermalReceiptProps> = ({
           {order.customerAddress && (
             <div className="flex justify-between items-baseline gap-1.5 pt-0.5">
               <span className="shrink-0 font-bold">Địa chỉ:</span>
-              <span className="text-right font-bold break-words flex-1 min-w-0">
+              <span className="text-right font-bold break-words whitespace-pre-line flex-1 min-w-0">
                 {order.customerAddress}
               </span>
             </div>

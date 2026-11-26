@@ -70,6 +70,38 @@ export function isAddressMatching(addrA: string, addrB: string): boolean {
 }
 
 /**
+ * Format 1 or multiple delivery addresses for receipt/bill display.
+ * - 0 addresses: ''
+ * - 1 address: the address as-is
+ * - 2+ addresses: numbered lines (`1) ...\n2) ...`) so all addresses show clearly on K80 thermal bills
+ */
+export function formatMultiAddressesForReceipt(addresses: string[]): string {
+  const clean = (addresses || []).map(a => String(a || '').trim()).filter(Boolean);
+  if (clean.length === 0) return '';
+  if (clean.length === 1) return clean[0];
+  return clean.map((addr, idx) => `${idx + 1}) ${addr}`).join('\n');
+}
+
+/**
+ * Return the default receipt/bill address string for a customer.
+ * Shows all addresses (primary + extraAddresses) when a customer has 2 or more addresses.
+ */
+export function formatCustomerDefaultReceiptAddress(
+  customer: Pick<Customer, 'address' | 'extraAddresses'> | null | undefined
+): string {
+  return formatMultiAddressesForReceipt(getAllCustomerAddresses(customer));
+}
+
+/**
+ * Check whether the current bill address matches the combined multi-address string.
+ */
+export function isAllAddressesSelected(currentValue: string, addresses: string[]): boolean {
+  if (!addresses || addresses.length <= 1) return false;
+  const formatted = formatMultiAddressesForReceipt(addresses);
+  return String(currentValue || '').normalize('NFC').trim() === formatted.normalize('NFC').trim();
+}
+
+/**
  * Determine whether a slash at `slashIndex` inside `str` is an address boundary
  * (separating two distinct delivery addresses) vs a house-number / alley / lot / date slash.
  */

@@ -13,6 +13,9 @@ import {
   normalizeAddressList,
   getAllCustomerAddresses,
   isAddressMatching,
+  formatMultiAddressesForReceipt,
+  formatCustomerDefaultReceiptAddress,
+  isAllAddressesSelected,
   extractIndividualAddresses,
   convertAddressToExtraAddresses,
 } from '../src/utils/addressUtils.ts';
@@ -532,6 +535,31 @@ const sentinelModal = fs.readFileSync(path.resolve('src/components/customers/Cus
 const schemaSql = fs.readFileSync(path.resolve('supabase_schema.sql'), 'utf8');
 
 assert.ok(posPage.includes('Đ/c {idx + 1}'), 'PosPage must render Đ/c 1, Đ/c 2... chips');
+assert.ok(posPage.includes('Cả {selectedCustomerAddresses.length} đ/c'), 'PosPage must render multi-address Cả N đ/c pill');
+assert.ok(
+  formatMultiAddressesForReceipt(['21 ngõ 198 Trần Cung', '15 Duy Tân']) === '1) 21 ngõ 198 Trần Cung\n2) 15 Duy Tân',
+  'formatMultiAddressesForReceipt must number 2+ addresses on separate lines'
+);
+assert.strictEqual(
+  formatMultiAddressesForReceipt(['21 ngõ 198 Trần Cung']),
+  '21 ngõ 198 Trần Cung',
+  'formatMultiAddressesForReceipt must keep single address plain'
+);
+assert.strictEqual(
+  formatCustomerDefaultReceiptAddress({
+    address: '21 ngõ 198 Trần Cung',
+    extraAddresses: ['15 Duy Tân'],
+  }),
+  '1) 21 ngõ 198 Trần Cung\n2) 15 Duy Tân',
+  'formatCustomerDefaultReceiptAddress must include all customer addresses'
+);
+assert.strictEqual(
+  isAllAddressesSelected('1) 21 ngõ 198 Trần Cung\n2) 15 Duy Tân', ['21 ngõ 198 Trần Cung', '15 Duy Tân']),
+  true,
+  'isAllAddressesSelected must detect combined multi-address string'
+);
+const thermalReceipt = fs.readFileSync(path.resolve('src/components/pos/ThermalReceipt.tsx'), 'utf8');
+assert.ok(thermalReceipt.includes('whitespace-pre-line'), 'ThermalReceipt must render multi-line customerAddress cleanly');
 assert.ok(customersPage.includes('AddressListEditor'), 'CustomersPage must use AddressListEditor');
 assert.ok(customersPage.includes('chưa đồng bộ Cloud'), 'CustomersPage must show cloud pending notice when column missing');
 assert.ok(sentinelModal.includes('Chấp nhận SĐT 1 & 2'), 'Sentinel must offer 1-click phone split accept');
