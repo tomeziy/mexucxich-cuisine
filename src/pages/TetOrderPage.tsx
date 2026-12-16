@@ -36,6 +36,7 @@ import {
 import {
   buildTetVietQrUrl,
   calculateTetDeposit,
+  copyTextReliable,
   formatTetBillForMessenger,
   generateTetOrderCode,
   getEffectiveTetItemPrice,
@@ -46,6 +47,10 @@ import { removeVietnameseTones } from '../utils/vietnamese';
 const CUSTOMER_PROFILE_KEY = 'mxc_tet_customer_profile_v1';
 const MY_ORDERS_KEY = 'mxc_tet_my_orders_v1';
 const DRAFT_CART_KEY = 'mxc_tet_cart_v1';
+
+interface SavedTetOrder extends TetPreorder {
+  _savedToCloud?: boolean;
+}
 
 interface CartLine {
   key: string;
@@ -123,12 +128,13 @@ export const TetOrderPage: React.FC = () => {
 
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [submitError, setSubmitError] = useState<string>('');
-  const [confirmedOrder, setConfirmedOrder] = useState<TetPreorder | null>(null);
+  const [confirmedOrder, setConfirmedOrder] = useState<SavedTetOrder | null>(null);
   const [confirmedSavedToCloud, setConfirmedSavedToCloud] = useState<boolean>(true);
   const [copiedField, setCopiedField] = useState<string>('');
+  const [showPlainBillText, setShowPlainBillText] = useState<boolean>(false);
 
   // Saved past bills on customer's phone
-  const [myOrders, setMyOrders] = useState<TetPreorder[]>(() => {
+  const [myOrders, setMyOrders] = useState<SavedTetOrder[]>(() => {
     try {
       const raw = localStorage.getItem(MY_ORDERS_KEY);
       if (raw) {
@@ -202,9 +208,16 @@ export const TetOrderPage: React.FC = () => {
   );
 
   const totalItemsCount = useMemo(
-    () => cartWithLivePrices.reduce((sum, l) => sum + l.qty, 0),
+    () =>
+      Math.round(cartWithLivePrices.reduce((sum, l) => sum + l.qty, 0) * 100) / 100,
     [cartWithLivePrices]
   );
+
+  useEffect(() => {
+    if (config.depositPercent <= 0 && paymentPreference === 'deposit') {
+      setPaymentPreference('cod');
+    }
+  }, [config.depositPercent, paymentPreference]);
 
   const depositAmount = useMemo(
     () => calculateTetDeposit(subtotal, config.depositPercent, paymentPreference),
@@ -310,7 +323,7 @@ export const TetOrderPage: React.FC = () => {
           name: dish.name,
           variantId: variant?.id,
           variantLabel: variant?.label,
-          unit: variant?.label ? `${dish.unit} - ${variant.label}` : dish.unit,
+          unit: dish.unit,
           qty: Math.round(initQty * 100) / 100,
           unitPrice,
           imageUrl: dish.imageUrl,
@@ -330,12 +343,14 @@ export const TetOrderPage: React.FC = () => {
   };
 
   const handleCopyText = async (text: string, fieldId: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextReliable(text);
+    if (ok) {
       setCopiedField(fieldId);
       setTimeout(() => setCopiedField(prev => (prev === fieldId ? '' : prev)), 2500);
-    } catch {
-      alert('Không copy tự động được, vui lòng nhấn giữ để copy thủ công.');
+    } else if (fieldId === 'bill') {
+      setShowPlainBillText(true);
+    } else {
+      alert('Trình duyệt chặn tự động copy — bạn vui lòng chạm giữ trực tiếp vào chữ để copy.');
     }
   };
 
@@ -343,10 +358,29 @@ export const TetOrderPage: React.FC = () => {
     e.preventDefault();
     setSubmitError('');
 
+    if (!config.isOpen) {
+      setSubmitError(`Quán hiện đang tạm ngừng nhận đơn mới. Vui lòng gọi ${config.hotline} nhé!`);
+      return;
+    }
+
     if (cartWithLivePrices.length === 0) {
       setSubmitError('Vui lòng chọn ít nhất 1 món vào bill trước khi đặt hàng!');
       return;
     }
+
+    // Block sold-out or deactivated cached cart items
+    const itemMap = new Map(menuItems.map(m => [m.id, m]));
+    const unavailableItem = cartWithLivePrices.find(line => {
+      const m = itemMap.get(line.itemId);
+      return !m || !m.isActive || m.isSoldOut;
+    });
+    if (unavailableItem) {
+      setSubmitError(
+        `Món "${unavailableItem.name}" hiện đã hết hàng hoặc ngừng bán. Vui lòng xóa món này khỏi bill trước khi đặt!`
+      );
+      return;
+    }
+
     if (!customerName.trim()) {
       setSubmitError('Vui lòng nhập Tên hoặc Facebook của bạn để quán tiện liên hệ!');
       return;
@@ -379,6 +413,10 @@ export const TetOrderPage: React.FC = () => {
       note: line.note || undefined,
     }));
 
+    const effectivePreference =
+      config.depositPercent <= 0 && paymentPreference === 'deposit' ? 'cod' : paymentPreference;
+    const effectiveDeposit = calculateTetDeposit(subtotal, config.depositPercent, effectivePreference);
+
     const order: TetPreorder = {
       id: generateTetOrderCode(),
       createdAt: new Date().toISOString(),
@@ -392,9 +430,9 @@ export const TetOrderPage: React.FC = () => {
       items: preorderItems,
       priceTier: activeTier,
       subtotal,
-      depositAmount,
+      depositAmount: effectiveDeposit,
       depositPaid: false,
-      paymentPreference,
+      paymentPreference: effectivePreference,
       note: orderNote.trim(),
       status: 'new',
     };
@@ -403,13 +441,28 @@ export const TetOrderPage: React.FC = () => {
     const res = await submitPublicTetPreorder(order);
     setIsSubmitting(false);
 
-    setConfirmedOrder(order);
+    const finalOrder: SavedTetOrder = {
+      ...order,
+      id: res.orderId || order.id,
+      _savedToCloud: res.savedToCloud,
+    };
+
+    if (!res.savedToCloud && res.error !== 'TABLES_MISSING') {
+      // Transient network error: preserve cart so customer doesn't lose selections if they retry
+      setSubmitError(
+        `Chưa gửi được đơn lên Cloud (${res.error || 'mạng yếu'}). Hãy kiểm tra mạng và bấm lại, hoặc copy bill gửi trực tiếp cho Hằng.`
+      );
+      return;
+    }
+
+    setConfirmedOrder(finalOrder);
     setConfirmedSavedToCloud(res.savedToCloud);
+    setShowPlainBillText(!res.savedToCloud);
     setCart([]);
     localStorage.removeItem(DRAFT_CART_KEY);
 
     setMyOrders(prev => {
-      const next = [order, ...prev.filter(o => o.id !== order.id)].slice(0, 15);
+      const next = [finalOrder, ...prev.filter(o => o.id !== finalOrder.id)].slice(0, 15);
       try {
         localStorage.setItem(MY_ORDERS_KEY, JSON.stringify(next));
       } catch {
@@ -638,37 +691,87 @@ export const TetOrderPage: React.FC = () => {
             </div>
           )}
 
-          {/* Action Buttons: Copy Messenger + Call + New Order */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={() => handleCopyText(messengerText, 'bill')}
-              className="py-3.5 px-4 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-extrabold text-sm shadow-md flex items-center justify-center gap-2 transition active:scale-95"
-            >
-              {copiedField === 'bill' ? (
-                <>
-                  <Check className="w-4 h-4" />
-                  <span>Đã copy Bill! Dán vào Messenger ngay</span>
-                </>
-              ) : (
-                <>
-                  <MessageCircle className="w-4 h-4" />
-                  <span>Copy Bill gửi Messenger cho Hằng</span>
-                </>
-              )}
-            </button>
+          {/* Action Buttons: Copy Messenger + Open Facebook + Plain Bill Textarea + New Order */}
+          <div className="space-y-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => handleCopyText(messengerText, 'bill')}
+                className="py-3.5 px-4 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-extrabold text-sm shadow-md flex items-center justify-center gap-2 transition active:scale-95"
+              >
+                {copiedField === 'bill' ? (
+                  <>
+                    <Check className="w-4 h-4" />
+                    <span>Đã copy Bill! Dán vào Messenger ngay</span>
+                  </>
+                ) : (
+                  <>
+                    <MessageCircle className="w-4 h-4" />
+                    <span>Copy Bill gửi Messenger cho Hằng</span>
+                  </>
+                )}
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setConfirmedOrder(null);
-                setOrderNote('');
-              }}
-              className="py-3.5 px-4 rounded-2xl bg-white border-2 border-amber-400 hover:bg-amber-50 text-amber-900 font-extrabold text-sm flex items-center justify-center gap-2 transition active:scale-95"
-            >
-              <RotateCcw className="w-4 h-4" />
-              <span>Đặt thêm đơn mới</span>
-            </button>
+              {config.facebookUrl ? (
+                <a
+                  href={config.facebookUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="py-3.5 px-4 rounded-2xl bg-sky-50 border-2 border-sky-300 hover:bg-sky-100 text-sky-900 font-extrabold text-sm flex items-center justify-center gap-2 transition active:scale-95"
+                >
+                  <MessageCircle className="w-4 h-4 text-sky-600" />
+                  <span>Mở Facebook nhắn Hằng</span>
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmedOrder(null);
+                    setOrderNote('');
+                  }}
+                  className="py-3.5 px-4 rounded-2xl bg-white border-2 border-amber-400 hover:bg-amber-50 text-amber-900 font-extrabold text-sm flex items-center justify-center gap-2 transition active:scale-95"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  <span>Đặt thêm đơn mới</span>
+                </button>
+              )}
+            </div>
+
+            {config.facebookUrl && (
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmedOrder(null);
+                  setOrderNote('');
+                }}
+                className="w-full py-3 px-4 rounded-2xl bg-white border-2 border-amber-400 hover:bg-amber-50 text-amber-900 font-extrabold text-sm flex items-center justify-center gap-2 transition active:scale-95"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>Đặt thêm đơn mới</span>
+              </button>
+            )}
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-3 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-slate-600">Nội dung Bill dạng văn bản (nhấn giữ để copy nếu cần):</span>
+                <button
+                  type="button"
+                  onClick={() => setShowPlainBillText(v => !v)}
+                  className="font-extrabold text-blue-700 underline"
+                >
+                  {showPlainBillText ? 'Thu gọn' : 'Hiện chữ'}
+                </button>
+              </div>
+              {showPlainBillText && (
+                <textarea
+                  readOnly
+                  rows={8}
+                  value={messengerText}
+                  onFocus={e => e.currentTarget.select()}
+                  className="w-full p-2.5 rounded-xl bg-slate-50 border border-slate-200 font-mono text-[11px] text-slate-800 resize-none"
+                />
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -1011,7 +1114,7 @@ export const TetOrderPage: React.FC = () => {
                         <p className="font-bold text-slate-900 leading-snug">
                           {line.name}
                           {line.variantLabel && (
-                            <span className="ml-1 text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.2 rounded">
+                            <span className="ml-1 text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded">
                               {line.variantLabel}
                             </span>
                           )}
@@ -1033,7 +1136,13 @@ export const TetOrderPage: React.FC = () => {
                                 prev
                                   .map(c =>
                                     c.key === line.key
-                                      ? { ...c, qty: Math.round((c.qty - 1) * 100) / 100 }
+                                      ? {
+                                          ...c,
+                                          qty:
+                                            Math.round(
+                                              (c.qty - (c.qty % 1 !== 0 ? 0.5 : 1)) * 100
+                                            ) / 100,
+                                        }
                                       : c
                                   )
                                   .filter(c => c.qty > 0)
@@ -1393,6 +1502,9 @@ export const TetOrderPage: React.FC = () => {
                             if (existing) {
                               setModalQty(existing.qty);
                               setModalNote(existing.note || '');
+                            } else {
+                              setModalQty(1);
+                              setModalNote('');
                             }
                           }}
                           className={`p-2 rounded-xl border text-left text-xs transition flex items-center justify-between ${
@@ -1496,7 +1608,8 @@ export const TetOrderPage: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setConfirmedOrder(ord);
-                    setConfirmedSavedToCloud(true);
+                    setConfirmedSavedToCloud(ord._savedToCloud !== false);
+                    setShowPlainBillText(ord._savedToCloud === false);
                     setShowHistoryModal(false);
                   }}
                   className="w-full p-3 rounded-xl border border-slate-200 hover:border-red-400 text-left flex items-center justify-between gap-2 transition"

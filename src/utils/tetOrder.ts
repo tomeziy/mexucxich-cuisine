@@ -21,8 +21,49 @@ export function getEffectiveTetItemPrice(
 }
 
 export function generateTetOrderCode(): string {
-  const num = Math.floor(1000 + Math.random() * 9000);
-  return `TET27-${num}`;
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const timeTag = Math.floor(Date.now() / 1000)
+    .toString(36)
+    .slice(-2)
+    .toUpperCase();
+  let rand = '';
+  for (let i = 0; i < 4; i++) {
+    rand += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return `TET27-${timeTag}${rand}`;
+}
+
+/**
+ * Clipboard copy helper with automatic textarea + execCommand fallback for iOS/Messenger WebViews
+ * where navigator.clipboard.writeText may be restricted.
+ */
+export async function copyTextReliable(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fall through to textarea fallback
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-9999px';
+    textarea.style.top = '0';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    const copied = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return Boolean(copied);
+  } catch {
+    return false;
+  }
 }
 
 export function calculateTetDeposit(
@@ -77,38 +118,43 @@ export function formatTetBillForMessenger(
   config?: Pick<TetStoreConfig, 'bankCode' | 'bankAccount' | 'bankAccountName' | 'hotline'>
 ): string {
   const lines: string[] = [
-    `DON DAT DO TET 2027 - ${order.id}`,
-    `Khach hang: ${order.customerName}`,
-    `SDT: ${order.customerPhone}`,
-    `Dia chi: ${order.customerAddress}`,
-    `Ngay giao: ${order.deliveryDateLunar} (${order.deliveryDateSolar}) - ${order.deliveryTimeSlot}`,
+    `ĐƠN ĐẶT ĐỒ TẾT 2027 - #${order.id}`,
+    `Khách hàng: ${order.customerName}`,
+    `SĐT: ${order.customerPhone}`,
+    `Địa chỉ: ${order.customerAddress}`,
+    `Ngày giao: ${order.deliveryDateLunar} (${order.deliveryDateSolar}) - ${order.deliveryTimeSlot}`,
     `------------------------`,
   ];
 
   for (const item of order.items) {
-    const label = item.variantLabel ? `${item.name} (${item.variantLabel})` : item.name;
+    const unitAlreadyHasVariant =
+      item.variantLabel &&
+      item.unit &&
+      item.unit.toLowerCase().includes(item.variantLabel.toLowerCase());
+    const variantSuffix =
+      item.variantLabel && !unitAlreadyHasVariant ? ` (${item.variantLabel})` : '';
     lines.push(
-      `- ${label} (${item.unit}): ${item.qty} x ${formatMoneyPlain(item.unitPrice)} = ${formatMoneyPlain(item.lineTotal)}`
+      `- ${item.name}${variantSuffix} [${item.unit}]: ${item.qty} x ${formatMoneyPlain(item.unitPrice)} = ${formatMoneyPlain(item.lineTotal)}`
     );
     if (item.note) {
-      lines.push(`  Ghi chu mon: ${item.note}`);
+      lines.push(`  Ghi chú món: ${item.note}`);
     }
   }
 
   lines.push(`------------------------`);
-  lines.push(`Tong don: ${formatMoneyPlain(order.subtotal)}`);
+  lines.push(`Tổng đơn: ${formatMoneyPlain(order.subtotal)}`);
 
   if (order.paymentPreference === 'full') {
-    lines.push(`Thanh toan: Chuyen khoan 100% (${formatMoneyPlain(order.depositAmount)})`);
+    lines.push(`Thanh toán: Chuyển khoản 100% (${formatMoneyPlain(order.depositAmount)})`);
   } else if (order.paymentPreference === 'deposit' && order.depositAmount > 0) {
-    lines.push(`Tien coc: ${formatMoneyPlain(order.depositAmount)}`);
-    lines.push(`Con lai khi nhan: ${formatMoneyPlain(Math.max(0, order.subtotal - order.depositAmount))}`);
+    lines.push(`Tiền cọc: ${formatMoneyPlain(order.depositAmount)}`);
+    lines.push(`Còn lại khi nhận: ${formatMoneyPlain(Math.max(0, order.subtotal - order.depositAmount))}`);
   } else {
-    lines.push(`Thanh toan: Thu ho khi nhan hang (COD)`);
+    lines.push(`Thanh toán: Thu hộ khi nhận hàng (COD)`);
   }
 
   if (order.note) {
-    lines.push(`Ghi chu don: ${order.note}`);
+    lines.push(`Ghi chú đơn: ${order.note}`);
   }
 
   if (config?.bankAccount && order.paymentPreference !== 'cod' && order.depositAmount > 0) {
@@ -179,7 +225,8 @@ export function convertTetPreorderToPosOrderPayload(
   customerId: string
 ): Omit<Order, 'id' | 'createdAt'> {
   const orderItems: OrderItem[] = (preorder.items || []).map(it => {
-    const displayName = it.variantLabel ? `${it.name} (${it.variantLabel})` : it.name;
+    const baseName = it.variantLabel ? `${it.name} (${it.variantLabel})` : it.name;
+    const displayName = it.note ? `${baseName} [${it.note}]` : baseName;
     return {
       productId: it.variantId ? `${it.itemId}_${it.variantId}` : it.itemId,
       name: displayName,
@@ -193,9 +240,11 @@ export function convertTetPreorderToPosOrderPayload(
   });
 
   const total = Math.max(0, Math.round(Number(preorder.subtotal) || 0));
-  const deposited = preorder.depositPaid ? Math.min(total, Math.max(0, Math.round(Number(preorder.depositAmount) || 0))) : 0;
+  const deposited = preorder.depositPaid
+    ? Math.min(total, Math.max(0, Math.round(Number(preorder.depositAmount) || 0)))
+    : 0;
 
-  let paymentMethod: Order['paymentMethod'] = 'cash';
+  let paymentMethod: Order['paymentMethod'] = 'debt';
   let paidAmount = 0;
   let debtAmount = total;
 
@@ -208,9 +257,10 @@ export function convertTetPreorderToPosOrderPayload(
     paidAmount = deposited;
     debtAmount = Math.max(0, total - deposited);
   } else {
-    paymentMethod = 'cash';
-    paidAmount = total;
-    debtAmount = 0;
+    // Unpaid / COD Tet preorders have not yet collected cash on push-to-POS
+    paymentMethod = 'debt';
+    paidAmount = 0;
+    debtAmount = total;
   }
 
   const scheduleTag = `[TET 2027 - ${preorder.id}] Giao ${preorder.deliveryDateLunar} (${preorder.deliveryDateSolar}) - ${preorder.deliveryTimeSlot}`;
@@ -232,7 +282,7 @@ export function convertTetPreorderToPosOrderPayload(
     shippingNote: noteParts.join(' | '),
     total,
     paymentMethod,
-    cashGiven: paymentMethod === 'cash' ? total : 0,
+    cashGiven: 0,
     change: 0,
     paidAmount,
     debtAmount,

@@ -1,6 +1,7 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import type { TetMenuItem, TetPreorder, TetStoreConfig } from '../types/tet.ts';
 import { DEFAULT_TET_CONFIG, INITIAL_TET_MENU_2027 } from '../data/tetMenu2027.ts';
+import { generateTetOrderCode } from '../utils/tetOrder.ts';
 import {
   DEFAULT_SUPABASE_ANON_KEY,
   DEFAULT_SUPABASE_URL,
@@ -84,7 +85,15 @@ create policy "Authenticated full access tet_menu_items" on tet_menu_items for a
 
 drop policy if exists "Anon insert tet_preorders" on tet_preorders;
 create policy "Anon insert tet_preorders" on tet_preorders for insert to anon with check (
-  status = 'new' and deposit_paid = false and linked_pos_order_id is null
+  status = 'new'
+  and deposit_paid = false
+  and linked_pos_order_id is null
+  and subtotal >= 0
+  and deposit_amount >= 0
+  and jsonb_typeof(items) = 'array'
+  and jsonb_array_length(items) > 0
+  and length(trim(customer_name)) > 0
+  and length(trim(customer_phone)) >= 8
 );
 drop policy if exists "Authenticated full access tet_preorders" on tet_preorders;
 create policy "Authenticated full access tet_preorders" on tet_preorders for all to authenticated using (true) with check (true);
@@ -270,27 +279,67 @@ export async function fetchPublicTetStorefront(): Promise<{
 export async function submitPublicTetPreorder(order: TetPreorder): Promise<{
   success: boolean;
   savedToCloud: boolean;
+  orderId: string;
   error?: string;
 }> {
   try {
     const client = getPublicTetSupabaseClient();
-    const row = transformTetPreorderToDb(order, true);
-    const { error } = await client.from('tet_preorders').insert([row]);
-    if (error) {
+    let activeOrder = order;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const row = transformTetPreorderToDb(activeOrder, true);
+      const { error } = await client.from('tet_preorders').insert([row]);
+      if (!error) {
+        return { success: true, savedToCloud: true, orderId: activeOrder.id };
+      }
+      // Retry once with a fresh code if PK collision (23505) occurs
+      if (String(error.code) === '23505' && attempt === 0) {
+        activeOrder = { ...activeOrder, id: generateTetOrderCode() };
+        continue;
+      }
       console.warn('submitPublicTetPreorder error:', error);
       return {
         success: false,
         savedToCloud: false,
+        orderId: activeOrder.id,
         error: isMissingRelationError(error) ? 'TABLES_MISSING' : error.message,
       };
     }
-    return { success: true, savedToCloud: true };
+
+    return {
+      success: false,
+      savedToCloud: false,
+      orderId: activeOrder.id,
+      error: 'Không thể gửi đơn lên Cloud',
+    };
   } catch (e: any) {
     return {
       success: false,
       savedToCloud: false,
+      orderId: order.id,
       error: e?.message || 'Network error',
     };
+  }
+}
+
+export async function fetchAdminTetPreordersOnly(): Promise<{
+  preorders: TetPreorder[];
+  error?: string;
+}> {
+  try {
+    const client = getSupabaseClient();
+    if (!client) return { preorders: [], error: 'Chưa kết nối Supabase' };
+    await ensureSupabaseJwtSession();
+    const { data, error } = await client
+      .from('tet_preorders')
+      .select('*')
+      .order('created_at', { ascending: false });
+    if (error) return { preorders: [], error: error.message };
+    return {
+      preorders: Array.isArray(data) ? data.map(transformTetPreorderFromDb) : [],
+    };
+  } catch (e: any) {
+    return { preorders: [], error: e?.message || 'Network error' };
   }
 }
 
@@ -300,88 +349,112 @@ export async function fetchAdminTetData(): Promise<{
   preorders: TetPreorder[];
   tablesMissing: boolean;
   cloudItemCount: number;
+  error?: string;
 }> {
-  const client = getSupabaseClient();
-  if (!client) {
+  try {
+    const client = getSupabaseClient();
+    if (!client) {
+      return {
+        config: DEFAULT_TET_CONFIG,
+        items: INITIAL_TET_MENU_2027,
+        preorders: [],
+        tablesMissing: true,
+        cloudItemCount: 0,
+      };
+    }
+
+    await ensureSupabaseJwtSession();
+
+    const [cfgRes, menuRes, ordRes] = await Promise.all([
+      client.from('tet_config').select('*').eq('id', TET_CONFIG_ROW_ID).maybeSingle(),
+      client.from('tet_menu_items').select('*').order('stt', { ascending: true }),
+      client.from('tet_preorders').select('*').order('created_at', { ascending: false }),
+    ]);
+
+    const tablesMissing =
+      isMissingRelationError(cfgRes.error) ||
+      isMissingRelationError(menuRes.error) ||
+      isMissingRelationError(ordRes.error);
+
+    const config: TetStoreConfig =
+      !cfgRes.error && cfgRes.data?.data
+        ? { ...DEFAULT_TET_CONFIG, ...cfgRes.data.data }
+        : DEFAULT_TET_CONFIG;
+
+    const cloudItems =
+      !menuRes.error && Array.isArray(menuRes.data)
+        ? menuRes.data.map(transformTetMenuItemFromDb)
+        : [];
+
+    const preorders =
+      !ordRes.error && Array.isArray(ordRes.data)
+        ? ordRes.data.map(transformTetPreorderFromDb)
+        : [];
+
+    return {
+      config,
+      items: cloudItems.length > 0 ? cloudItems : INITIAL_TET_MENU_2027,
+      preorders,
+      tablesMissing,
+      cloudItemCount: cloudItems.length,
+    };
+  } catch (e: any) {
+    console.warn('fetchAdminTetData error:', e);
     return {
       config: DEFAULT_TET_CONFIG,
       items: INITIAL_TET_MENU_2027,
       preorders: [],
-      tablesMissing: true,
+      tablesMissing: false,
       cloudItemCount: 0,
+      error: e?.message || 'Không tải được dữ liệu Tết từ Cloud',
     };
   }
-
-  await ensureSupabaseJwtSession();
-
-  const [cfgRes, menuRes, ordRes] = await Promise.all([
-    client.from('tet_config').select('*').eq('id', TET_CONFIG_ROW_ID).maybeSingle(),
-    client.from('tet_menu_items').select('*').order('stt', { ascending: true }),
-    client.from('tet_preorders').select('*').order('created_at', { ascending: false }),
-  ]);
-
-  const tablesMissing =
-    isMissingRelationError(cfgRes.error) ||
-    isMissingRelationError(menuRes.error) ||
-    isMissingRelationError(ordRes.error);
-
-  const config: TetStoreConfig =
-    !cfgRes.error && cfgRes.data?.data
-      ? { ...DEFAULT_TET_CONFIG, ...cfgRes.data.data }
-      : DEFAULT_TET_CONFIG;
-
-  const cloudItems =
-    !menuRes.error && Array.isArray(menuRes.data)
-      ? menuRes.data.map(transformTetMenuItemFromDb)
-      : [];
-
-  const preorders =
-    !ordRes.error && Array.isArray(ordRes.data)
-      ? ordRes.data.map(transformTetPreorderFromDb)
-      : [];
-
-  return {
-    config,
-    items: cloudItems.length > 0 ? cloudItems : INITIAL_TET_MENU_2027,
-    preorders,
-    tablesMissing,
-    cloudItemCount: cloudItems.length,
-  };
 }
 
 export async function saveTetConfigToCloud(config: TetStoreConfig): Promise<{ success: boolean; error?: string }> {
-  const client = getSupabaseClient();
-  if (!client) return { success: false, error: 'Chưa kết nối Supabase' };
-  await ensureSupabaseJwtSession();
-  const payload = { ...config, updatedAt: new Date().toISOString() };
-  const { error } = await client.from('tet_config').upsert(
-    {
-      id: TET_CONFIG_ROW_ID,
-      data: payload,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' }
-  );
-  if (error) return { success: false, error: error.message };
-  return { success: true };
+  try {
+    const client = getSupabaseClient();
+    if (!client) return { success: false, error: 'Chưa kết nối Supabase' };
+    await ensureSupabaseJwtSession();
+    const payload = { ...config, updatedAt: new Date().toISOString() };
+    const { error } = await client.from('tet_config').upsert(
+      {
+        id: TET_CONFIG_ROW_ID,
+        data: payload,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'id' }
+    );
+    if (error) return { success: false, error: error.message };
+    return { success: true };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Network error' };
+  }
 }
 
 export async function seedTetMenuToCloud(
   items: TetMenuItem[],
   config: TetStoreConfig
 ): Promise<{ success: boolean; count: number; error?: string }> {
-  const client = getSupabaseClient();
-  if (!client) return { success: false, count: 0, error: 'Chưa kết nối Supabase' };
-  await ensureSupabaseJwtSession();
+  try {
+    const client = getSupabaseClient();
+    if (!client) return { success: false, count: 0, error: 'Chưa kết nối Supabase' };
+    await ensureSupabaseJwtSession();
 
-  const rows = items.map(transformTetMenuItemToDb);
-  const { error: menuErr } = await client.from('tet_menu_items').upsert(rows, { onConflict: 'id' });
-  if (menuErr) {
-    return { success: false, count: 0, error: menuErr.message };
+    const rows = items.map(transformTetMenuItemToDb);
+    const { error: menuErr } = await client.from('tet_menu_items').upsert(rows, { onConflict: 'id' });
+    if (menuErr) {
+      return { success: false, count: 0, error: menuErr.message };
+    }
+
+    const cfgRes = await saveTetConfigToCloud(config);
+    if (!cfgRes.success) {
+      return { success: false, count: rows.length, error: cfgRes.error };
+    }
+    return { success: true, count: rows.length };
+  } catch (e: any) {
+    return { success: false, count: 0, error: e?.message || 'Network error' };
   }
-
-  await saveTetConfigToCloud(config);
-  return { success: true, count: rows.length };
 }
 
 export async function upsertTetMenuItemToCloud(item: TetMenuItem): Promise<{ success: boolean; error?: string }> {

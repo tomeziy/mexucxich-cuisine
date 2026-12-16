@@ -40,6 +40,7 @@ import {
   deleteTetMenuItemFromCloud,
   deleteTetPreorderFromCloud,
   fetchAdminTetData,
+  fetchAdminTetPreordersOnly,
   saveTetConfigToCloud,
   seedTetMenuToCloud,
   subscribeToTetPreordersRealtime,
@@ -50,6 +51,7 @@ import {
 import {
   aggregateKitchenSummaryByDate,
   convertTetPreorderToPosOrderPayload,
+  copyTextReliable,
 } from '../utils/tetOrder';
 import { formatVND } from '../utils/format';
 import { removeVietnameseTones } from '../utils/vietnamese';
@@ -113,11 +115,11 @@ export const TetAdminPage: React.FC = () => {
   };
 
   const handleCopy = async (text: string, id: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextReliable(text);
+    if (ok) {
       setCopiedId(id);
       setTimeout(() => setCopiedId(prev => (prev === id ? '' : prev)), 2500);
-    } catch {
+    } else {
       alert('Không copy được tự động, vui lòng copy thủ công.');
     }
   };
@@ -131,17 +133,30 @@ export const TetAdminPage: React.FC = () => {
       setPreorders(data.preorders);
       setTablesMissing(data.tablesMissing);
       setCloudItemCount(data.cloudItemCount);
+      if (data.error) {
+        showToast(data.error);
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Lỗi tải dữ liệu Tết');
     } finally {
       setIsLoading(false);
     }
   };
 
   useEffect(() => {
+    let mounted = true;
     loadAll();
-    const unsub = subscribeToTetPreordersRealtime(() => {
-      loadAll();
+    const unsub = subscribeToTetPreordersRealtime(async () => {
+      if (!mounted) return;
+      const { preorders: latestOrders, error } = await fetchAdminTetPreordersOnly();
+      if (mounted && !error) {
+        setPreorders(latestOrders);
+      }
     });
-    return () => unsub();
+    return () => {
+      mounted = false;
+      unsub();
+    };
   }, []);
 
   // =========================================================================
@@ -228,21 +243,33 @@ export const TetAdminPage: React.FC = () => {
           : o
       )
     );
-    await updateTetPreorderInCloud(preorder.id, {
+    const updRes = await updateTetPreorderInCloud(preorder.id, {
       status: 'pushed_to_pos',
       linkedPosOrderId: createdPosOrder.id,
     });
 
     setReceiptOrder(createdPosOrder);
-    showToast(`Đã đẩy đơn Tết #${preorder.id} sang POS (#${createdPosOrder.id})!`);
+    if (!updRes.success) {
+      showToast(
+        `Đã đẩy đơn POS #${createdPosOrder.id} nhưng chưa đồng bộ trạng thái Tết lên Cloud: ${updRes.error}`
+      );
+    } else {
+      showToast(`Đã đẩy đơn Tết #${preorder.id} sang POS (#${createdPosOrder.id})!`);
+    }
   };
 
   const handleDeleteOrder = async (order: TetPreorder) => {
     if (!window.confirm(`Xóa vĩnh viễn đơn đặt Tết #${order.id} của "${order.customerName}"?`)) {
       return;
     }
+    const prevOrders = preorders;
     setPreorders(prev => prev.filter(o => o.id !== order.id));
-    await deleteTetPreorderFromCloud(order.id);
+    const res = await deleteTetPreorderFromCloud(order.id);
+    if (!res.success) {
+      setPreorders(prevOrders);
+      showToast(`Không xóa được đơn #${order.id} trên Cloud: ${res.error}`);
+      return;
+    }
     showToast(`Đã xóa đơn #${order.id}`);
   };
 
@@ -316,10 +343,14 @@ export const TetAdminPage: React.FC = () => {
 
   const handleSeedAll79Items = async () => {
     setIsSaving(true);
-    const mergedItems = INITIAL_TET_MENU_2027.map(seed => {
+    const seedIdSet = new Set(INITIAL_TET_MENU_2027.map(s => s.id));
+    const mergedSeed = INITIAL_TET_MENU_2027.map(seed => {
       const existing = menuItems.find(m => m.id === seed.id);
       return existing ? { ...seed, ...existing } : seed;
     });
+    // Preserve custom staff-added dishes alongside the 79 PDF seed items
+    const customDishes = menuItems.filter(m => !seedIdSet.has(m.id));
+    const mergedItems = [...mergedSeed, ...customDishes];
     const res = await seedTetMenuToCloud(mergedItems, config);
     setIsSaving(false);
     if (!res.success) {
@@ -392,8 +423,14 @@ export const TetAdminPage: React.FC = () => {
 
   const handleDeleteDish = async (dish: TetMenuItem) => {
     if (!window.confirm(`Xóa món "#${dish.stt} ${dish.name}" khỏi Menu Tết?`)) return;
+    const prevItems = menuItems;
     setMenuItems(prev => prev.filter(m => m.id !== dish.id));
-    await deleteTetMenuItemFromCloud(dish.id);
+    const res = await deleteTetMenuItemFromCloud(dish.id);
+    if (!res.success) {
+      setMenuItems(prevItems);
+      showToast(`Không xóa được món ${dish.name}: ${res.error}`);
+      return;
+    }
     showToast(`Đã xóa món ${dish.name}`);
   };
 
@@ -533,7 +570,7 @@ export const TetAdminPage: React.FC = () => {
             <ShoppingBag className="w-4 h-4" />
             <span>Đơn đặt Tết ({preorders.length})</span>
             {orderStats.newCount > 0 && (
-              <span className="bg-amber-400 text-red-950 px-1.5 py-0.2 rounded-full text-[10px] font-black">
+              <span className="bg-amber-400 text-red-950 px-1.5 py-0.5 rounded-full text-[10px] font-black">
                 {orderStats.newCount} mới
               </span>
             )}
@@ -771,7 +808,7 @@ export const TetAdminPage: React.FC = () => {
                             <span>Xác nhận đơn</span>
                           </button>
                         )}
-                        {!ord.depositPaid && ord.status !== 'cancelled' && (
+                        {!ord.depositPaid && ord.depositAmount > 0 && ord.status !== 'cancelled' && (
                           <button
                             type="button"
                             onClick={() =>
@@ -1129,6 +1166,25 @@ export const TetAdminPage: React.FC = () => {
                   value={config.bankAccount}
                   onChange={e => setConfig(c => ({ ...c, bankAccount: e.target.value }))}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono font-bold"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-600 block mb-1">Link Facebook / Messenger nhận bill</label>
+                <input
+                  type="url"
+                  value={config.facebookUrl}
+                  onChange={e => setConfig(c => ({ ...c, facebookUrl: e.target.value }))}
+                  placeholder="https://www.facebook.com/..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-medium"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-600 block mb-1">Ghi chú chuyển khoản</label>
+                <input
+                  type="text"
+                  value={config.bankNote}
+                  onChange={e => setConfig(c => ({ ...c, bankNote: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-medium"
                 />
               </div>
               <div>

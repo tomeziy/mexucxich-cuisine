@@ -2043,7 +2043,15 @@ create policy "Authenticated full access tet_menu_items" on tet_menu_items for a
 
 drop policy if exists "Anon insert tet_preorders" on tet_preorders;
 create policy "Anon insert tet_preorders" on tet_preorders for insert to anon with check (
-  status = 'new' and deposit_paid = false and linked_pos_order_id is null
+  status = 'new'
+  and deposit_paid = false
+  and linked_pos_order_id is null
+  and subtotal >= 0
+  and deposit_amount >= 0
+  and jsonb_typeof(items) = 'array'
+  and jsonb_array_length(items) > 0
+  and length(trim(customer_name)) > 0
+  and length(trim(customer_phone)) >= 8
 );
 drop policy if exists "Authenticated full access tet_preorders" on tet_preorders;
 create policy "Authenticated full access tet_preorders" on tet_preorders for all to authenticated using (true) with check (true);

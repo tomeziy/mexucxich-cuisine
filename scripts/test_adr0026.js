@@ -116,7 +116,9 @@ const PROJECT_ROOT = path.resolve('.');
   ];
 
   const msgText = formatTetBillForMessenger(sampleOrders[0], DEFAULT_TET_CONFIG);
-  assert.ok(msgText.includes('TET27-1001') && msgText.includes('620.000đ') && msgText.includes('23 âm (30/01/2027)'));
+  assert.ok(msgText.includes('ĐƠN ĐẶT ĐỒ TẾT 2027 - #TET27-1001'));
+  assert.ok(msgText.includes('620.000đ') && msgText.includes('23 âm (30/01/2027)'));
+  assert.ok(!msgText.includes('(Hũ 300g) (200/300g - Hũ 300g)'), 'Messenger bill must not duplicate variant labels');
 
   // Cancelled order must be excluded from kitchen totals
   const kitchen = aggregateKitchenSummaryByDate(sampleOrders, '23 âm');
@@ -129,6 +131,19 @@ const PROJECT_ROOT = path.resolve('.');
   assert.strictEqual(posPayload.paidAmount, 310000);
   assert.strictEqual(posPayload.debtAmount, 310000);
   assert.ok(posPayload.shippingNote.includes('TET27-1001'));
+
+  // Regression check: unpaid / COD order must book as 'debt' (paidAmount: 0, debtAmount: total), never paid cash
+  const codOrder = {
+    ...sampleOrders[1],
+    status: 'confirmed',
+    items: [{ ...sampleOrders[1].items[0], note: 'Không lấy đầu cổ' }],
+  };
+  const codPayload = convertTetPreorderToPosOrderPayload(codOrder, 'KH_888');
+  assert.strictEqual(codPayload.paymentMethod, 'debt');
+  assert.strictEqual(codPayload.paidAmount, 0);
+  assert.strictEqual(codPayload.debtAmount, 260000);
+  assert.strictEqual(codPayload.cashGiven, 0);
+  assert.ok(codPayload.items[0].name.includes('[Không lấy đầu cổ]'), 'Item note must propagate to POS OrderItem');
 
   console.log('PASS Block 2: Pricing, deposit, VietQR, Messenger bill, kitchen summary & POS conversion verified.');
 }
@@ -144,12 +159,17 @@ const PROJECT_ROOT = path.resolve('.');
     tetRouteIdx !== -1 && storeProviderIdx !== -1 && tetRouteIdx < storeProviderIdx,
     '/dat-tet public route must stay isolated outside <StoreProvider>'
   );
+  assert.ok(appSrc.includes('lazy('), 'App.tsx must lazy-load routes so #/dat-tet skips heavy POS + xlsx bundle');
 
   const sqlSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'supabase_schema.sql'), 'utf8');
   assert.ok(sqlSrc.includes('grant select on public.tet_config to anon;'));
   assert.ok(sqlSrc.includes('grant select on public.tet_menu_items to anon;'));
   assert.ok(sqlSrc.includes('grant insert on public.tet_preorders to anon;'));
   assert.ok(!sqlSrc.includes('grant select on public.tet_preorders to anon;'), 'anon must never read tet_preorders');
+  assert.ok(
+    sqlSrc.includes('jsonb_array_length(items) > 0') && sqlSrc.includes('subtotal >= 0'),
+    'Anon insert tet_preorders RLS must enforce non-empty items and non-negative subtotal'
+  );
 
   const sidebarSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/components/layout/Sidebar.tsx'), 'utf8');
   assert.ok(sidebarSrc.includes("to: '/tet'"), 'Sidebar must include /tet navigation');
