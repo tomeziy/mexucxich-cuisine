@@ -11,9 +11,7 @@ export const LOCAL_ADMIN_AUTH_CONFIG_KEY = 'mxc_admin_auth_config_v1';
 export const LOCAL_AUTH_SESSION_KEY = 'mxc_auth_session_v1';
 
 export const DEFAULT_STORE_USERNAME = 'mexucxich';
-export const DEFAULT_STORE_PASSWORD_PLAIN = 'mexucxich123';
 export const DEFAULT_ADMIN_USERNAME = 'admin';
-export const DEFAULT_ADMIN_PASSWORD_PLAIN = 'admin2026';
 
 export type StoreRole = 'admin' | 'owner' | 'staff';
 
@@ -134,7 +132,7 @@ export function createDefaultStoreAuthConfig(): StoreAuthConfig {
   return {
     requireSignIn: true,
     username: DEFAULT_STORE_USERNAME,
-    passwordHash: hashStorePassword(DEFAULT_STORE_USERNAME, DEFAULT_STORE_PASSWORD_PLAIN, 'mxc_salt_v1'),
+    passwordHash: '',
     salt: 'mxc_salt_v1',
     sessionTtlDays: 30,
     updatedAt: '2026-11-22T00:00:00.000Z',
@@ -145,7 +143,7 @@ export function createDefaultAdminAuthConfig(): StoreAuthConfig {
   return {
     requireSignIn: true,
     username: DEFAULT_ADMIN_USERNAME,
-    passwordHash: hashStorePassword(DEFAULT_ADMIN_USERNAME, DEFAULT_ADMIN_PASSWORD_PLAIN, 'mxc_salt_v1'),
+    passwordHash: '',
     salt: 'mxc_salt_v1',
     sessionTtlDays: 30,
     updatedAt: '2026-11-22T00:00:00.000Z',
@@ -193,7 +191,7 @@ export function verifyStoreCredentials(
   inputPassword: string,
   config: StoreAuthConfig
 ): boolean {
-  if (!config || !inputPassword) return false;
+  if (!config || !config.passwordHash || !inputPassword) return false;
   const cleanUser = stripAuthEmailDomain(inputUsername);
   const expectedUser = stripAuthEmailDomain(config.username || '');
 

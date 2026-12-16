@@ -26,19 +26,25 @@ const PROJECT_ROOT = path.resolve(__dirname, '..');
 // Block 1: Dual-Role Auth (`mexucxich` Owner + `admin` Admin + Staff)
 // =========================================================================
 {
-  const ownerCfg = createDefaultStoreAuthConfig();
-  const adminCfg = createDefaultAdminAuthConfig();
+  const ownerCfg = {
+    ...createDefaultStoreAuthConfig(),
+    passwordHash: hashStorePassword('mexucxich', 'sample_owner_pw', 'mxc_salt_v1'),
+  };
+  const adminCfg = {
+    ...createDefaultAdminAuthConfig(),
+    passwordHash: hashStorePassword('admin', 'sample_admin_pw', 'mxc_salt_v1'),
+  };
 
   assert.equal(ownerCfg.requireSignIn, true);
   assert.equal(ownerCfg.username, 'mexucxich');
-  assert.equal(verifyStoreCredentials('mexucxich', 'mexucxich123', ownerCfg), true);
-  assert.equal(verifyStoreCredentials('hang', 'mexucxich123', ownerCfg), true);
-  assert.equal(verifyStoreCredentials('admin', 'admin2026', ownerCfg), false);
+  assert.equal(verifyStoreCredentials('mexucxich', 'sample_owner_pw', ownerCfg), true);
+  assert.equal(verifyStoreCredentials('hang', 'sample_owner_pw', ownerCfg), true);
+  assert.equal(verifyStoreCredentials('admin', 'sample_admin_pw', ownerCfg), false);
 
   assert.equal(adminCfg.username, 'admin');
-  assert.equal(verifyStoreCredentials('admin', 'admin2026', adminCfg), true);
-  assert.equal(verifyStoreCredentials('tung', 'admin2026', adminCfg), true);
-  assert.equal(verifyStoreCredentials('mexucxich', 'mexucxich123', adminCfg), false);
+  assert.equal(verifyStoreCredentials('admin', 'sample_admin_pw', adminCfg), true);
+  assert.equal(verifyStoreCredentials('tung', 'sample_admin_pw', adminCfg), true);
+  assert.equal(verifyStoreCredentials('mexucxich', 'sample_owner_pw', adminCfg), false);
 
   assert.equal(inferRoleFromUsernameOrMetadata('mexucxich'), 'owner');
   assert.equal(inferRoleFromUsernameOrMetadata('hang'), 'owner');
@@ -282,6 +288,22 @@ const PROJECT_ROOT = path.resolve(__dirname, '..');
   assert.ok(
     /saveSupabaseConfig\s*=[\s\S]*?try\s*\{[\s\S]*?localStorage\.setItem\(CLOUD_CONFIG_KEY/.test(supaSrc),
     'supabase.ts saveSupabaseConfig must guard localStorage.setItem inside try/catch'
+  );
+
+  // Security P0 guards: zero hardcoded plaintext passwords or client cred cache in src/
+  const authSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/utils/auth.ts'), 'utf8');
+  assert.ok(
+    !authSrc.includes('DEFAULT_STORE_PASSWORD_PLAIN') &&
+      !authSrc.includes('DEFAULT_ADMIN_PASSWORD_PLAIN') &&
+      !authSrc.includes('mexucxich123') &&
+      !authSrc.includes('admin2026'),
+    'src/utils/auth.ts must NOT contain any hardcoded plaintext passwords'
+  );
+  assert.ok(
+    !supaSrc.includes('saveLocalCredentialCache') &&
+      !supaSrc.includes('mexucxich123') &&
+      !supaSrc.includes('admin2026'),
+    'src/services/supabase.ts must NOT cache plaintext credentials or embed default passwords'
   );
 
   console.log('PASS Block 4: Outbox & Cloud Tombstone Ledger regression guards verified.');

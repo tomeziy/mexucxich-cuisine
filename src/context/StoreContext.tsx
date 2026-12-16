@@ -47,8 +47,6 @@ import {
   saveSupabaseConfig,
   hasActiveSupabaseAuthSession,
   ensureSupabaseJwtSession,
-  saveLocalCredentialCache,
-  clearLocalCredentialCache,
   cloudSyncProduct,
   cloudDeleteProduct,
   cloudDeleteProductsBatch,
@@ -799,8 +797,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // One-time Sentinel local data integrity audit & ADR-0020 fused phone repair on boot
   useEffect(() => {
-    // Reclaim legacy pre-ADR-0025 Vault keys first so mobile WebViews never hit 5MB QuotaExceededError
+    // Reclaim legacy pre-ADR-0025 Vault keys and any deprecated client-side credential cache
     purgeLegacyVaultStorage();
+    try {
+      localStorage.removeItem('mxc_auth_cred_cache_v1');
+    } catch {
+      // ignore
+    }
 
     const result = repairAndMigrateCustomers(stateRef.current.customers, stateRef.current.orders);
     let nextCustomers = result.repairedCustomers;
@@ -1424,7 +1427,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     localStorage.setItem(LOCAL_AUTH_SESSION_KEY, JSON.stringify(nextSession));
-    saveLocalCredentialCache(cleanUsername, password);
     setAuthSession(nextSession);
     setIsScreenLocked(false);
 
@@ -1435,7 +1437,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const logoutOrLockScreen = async (): Promise<void> => {
     localStorage.removeItem(LOCAL_AUTH_SESSION_KEY);
-    clearLocalCredentialCache();
     setAuthSession(null);
     setIsScreenLocked(true);
 

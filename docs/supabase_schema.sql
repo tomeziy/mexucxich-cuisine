@@ -108,9 +108,8 @@ $$;
 
 grant execute on function adjust_product_stock(p_id text, p_delta numeric) to authenticated, service_role;
 
--- 7. TẠO SẴN 2 TÀI KHOẢN SUPABASE AUTH (ĐÃ XÁC NHẬN SẴN EMAIL, KHÔNG CẦN MAIL XÁC NHẬN)
---    - Hằng (Chủ quán): username `mexucxich` / pass `mexucxich123`
---    - Quản trị (Admin): username `admin` / pass `admin2026`
+-- 7. TẠO SẴN 2 TÀI KHOẢN SUPABASE AUTH (ĐÃ XÁC NHẬN SẴN EMAIL, CHỈ CHẠY KHI CHƯA CÓ USER)
+--    Lưu ý: Nếu chạy trên database mới tinh, đổi 'CHANGE_ME_...' thành mật khẩu mạnh trước khi Run.
 create extension if not exists pgcrypto;
 
 do $$
@@ -127,7 +126,7 @@ begin
       created_at, updated_at, confirmation_token, email_change, email_change_token_new, recovery_token
     ) values (
       '00000000-0000-0000-0000-000000000000', v_owner_id, 'authenticated', 'authenticated',
-      'mexucxich@mexucxich.pos', crypt('mexucxich123', gen_salt('bf')),
+      'mexucxich@mexucxich.pos', crypt('CHANGE_ME_OWNER_PASSWORD', gen_salt('bf')),
       now(), '{"provider":"email","providers":["email"],"role":"owner"}'::jsonb,
       '{"username":"mexucxich","displayName":"Hoàng Minh Hằng"}'::jsonb,
       now(), now(), '', '', '', ''
@@ -150,7 +149,7 @@ begin
       created_at, updated_at, confirmation_token, email_change, email_change_token_new, recovery_token
     ) values (
       '00000000-0000-0000-0000-000000000000', v_admin_id, 'authenticated', 'authenticated',
-      'admin@mexucxich.pos', crypt('admin2026', gen_salt('bf')),
+      'admin@mexucxich.pos', crypt('CHANGE_ME_ADMIN_PASSWORD', gen_salt('bf')),
       now(), '{"provider":"email","providers":["email"],"role":"admin"}'::jsonb,
       '{"username":"admin","displayName":"Admin"}'::jsonb,
       now(), now(), '', '', '', ''
@@ -293,10 +292,129 @@ create policy "Anon insert tet_preorders" on tet_preorders for insert to anon wi
   and subtotal >= 0
   and deposit_amount >= 0
   and jsonb_typeof(items) = 'array'
-  and jsonb_array_length(items) > 0
-  and length(trim(customer_name)) > 0
-  and length(trim(customer_phone)) >= 8
+  and jsonb_array_length(items) between 1 and 50
+  and length(id) <= 32
+  and length(trim(customer_name)) between 1 and 120
+  and length(trim(customer_phone)) between 8 and 30
+  and length(coalesce(customer_address, '')) <= 300
+  and length(coalesce(note, '')) <= 500
 );
+
+create or replace function public.enforce_tet_preorder_integrity()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_cfg jsonb := '{}'::jsonb;
+  v_has_menu boolean := false;
+  v_tier text := 'preorder';
+  v_deposit_pct numeric := 50;
+  v_clean_phone text := '';
+  v_recent_count integer := 0;
+  v_item jsonb;
+  v_rebuilt_items jsonb := '[]'::jsonb;
+  v_menu record;
+  v_variant jsonb;
+  v_qty numeric;
+  v_unit_price numeric;
+  v_line_total numeric;
+  v_subtotal numeric := 0;
+begin
+  if coalesce(auth.role(), 'anon') <> 'anon' then
+    return NEW;
+  end if;
+
+  select data into v_cfg from public.tet_config where id = 'tet_2027' limit 1;
+  if coalesce((v_cfg->>'isOpen')::boolean, true) = false then
+    raise exception 'Quán hiện đang tạm đóng nhận đơn Tết online.';
+  end if;
+
+  v_clean_phone := regexp_replace(coalesce(NEW.customer_phone, ''), '\D', '', 'g');
+  if length(v_clean_phone) < 8 then
+    raise exception 'Số điện thoại không hợp lệ (cần ít nhất 8 chữ số).';
+  end if;
+
+  select count(*) into v_recent_count
+  from public.tet_preorders
+  where regexp_replace(coalesce(customer_phone, ''), '\D', '', 'g') = v_clean_phone
+    and created_at >= now() - interval '10 minutes';
+
+  if v_recent_count >= 5 then
+    raise exception 'Bạn vừa gửi quá nhiều đơn liên tiếp, vui lòng thử lại sau vài phút hoặc gọi hotline quán.';
+  end if;
+
+  select exists (select 1 from public.tet_menu_items limit 1) into v_has_menu;
+  if not v_has_menu then
+    return NEW;
+  end if;
+
+  v_tier := case when (v_cfg->>'activePriceTier') = 'tet' then 'tet' else 'preorder' end;
+  v_deposit_pct := greatest(0, least(100, coalesce((v_cfg->>'depositPercent')::numeric, 50)));
+
+  for v_item in select * from jsonb_array_elements(coalesce(NEW.items, '[]'::jsonb)) loop
+    select id, stt, name, preorder_price, tet_price, variants, is_active, is_sold_out
+    into v_menu
+    from public.tet_menu_items
+    where id = v_item->>'itemId'
+    limit 1;
+
+    if not found or not v_menu.is_active or v_menu.is_sold_out then
+      raise exception 'Món "%" hiện không còn bán hoặc đã hết hàng.', coalesce(v_item->>'name', v_item->>'itemId');
+    end if;
+
+    v_qty := coalesce((v_item->>'qty')::numeric, 0);
+    if v_qty <= 0 or v_qty > 100 then
+      raise exception 'Số lượng mỗi món phải lớn hơn 0 và tối đa 100.';
+    end if;
+
+    v_unit_price := case when v_tier = 'tet' then v_menu.tet_price else v_menu.preorder_price end;
+
+    if coalesce(v_item->>'variantId', '') <> '' and jsonb_typeof(v_menu.variants) = 'array' then
+      select v into v_variant
+      from jsonb_array_elements(v_menu.variants) as v
+      where v->>'id' = v_item->>'variantId'
+      limit 1;
+      if found then
+        v_unit_price := case
+          when v_tier = 'tet' then coalesce((v_variant->>'tetPrice')::numeric, v_unit_price)
+          else coalesce((v_variant->>'preorderPrice')::numeric, v_unit_price)
+        end;
+      end if;
+    end if;
+
+    v_line_total := round(v_unit_price * v_qty);
+    v_subtotal := v_subtotal + v_line_total;
+    v_rebuilt_items := v_rebuilt_items || jsonb_build_array(
+      v_item || jsonb_build_object(
+        'stt', v_menu.stt,
+        'name', v_menu.name,
+        'unitPrice', v_unit_price,
+        'lineTotal', v_line_total
+      )
+    );
+  end loop;
+
+  NEW.items := v_rebuilt_items;
+  NEW.price_tier := v_tier;
+  NEW.subtotal := v_subtotal;
+  NEW.deposit_amount := case
+    when NEW.payment_preference = 'cod' then 0
+    when NEW.payment_preference = 'full' then v_subtotal
+    when v_deposit_pct = 0 then 0
+    when v_deposit_pct = 100 then v_subtotal
+    else round((v_subtotal * v_deposit_pct / 100.0) / 1000.0) * 1000
+  end;
+
+  return NEW;
+end;
+$$;
+
+drop trigger if exists trg_enforce_tet_preorder_integrity on public.tet_preorders;
+create trigger trg_enforce_tet_preorder_integrity
+  before insert on public.tet_preorders
+  for each row execute function public.enforce_tet_preorder_integrity();
 drop policy if exists "Authenticated full access tet_preorders" on tet_preorders;
 create policy "Authenticated full access tet_preorders" on tet_preorders for all to authenticated using (true) with check (true);
 

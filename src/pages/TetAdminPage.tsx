@@ -458,11 +458,15 @@ export const TetAdminPage: React.FC = () => {
     if (!file || !editingDish) return;
     setIsUploadingImage(true);
     try {
-      const { url } = await uploadTetDishImage(file, editingDish.id);
-      setEditingDish(prev => (prev ? { ...prev, imageUrl: url } : null));
-      showToast('Đã tải & nén ảnh món gọn nhẹ!');
+      const res = await uploadTetDishImage(file, editingDish.id);
+      if (!res.success || !res.url) {
+        showToast(res.error || 'Không upload được ảnh lên Supabase Storage!');
+        return;
+      }
+      setEditingDish(prev => (prev ? { ...prev, imageUrl: res.url! } : null));
+      showToast('Đã nén & tải ảnh lên Supabase Storage thành công!');
     } catch (err: any) {
-      alert(err?.message || 'Không tải được ảnh');
+      showToast(err?.message || 'Không tải được ảnh');
     } finally {
       setIsUploadingImage(false);
     }

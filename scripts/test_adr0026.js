@@ -167,8 +167,17 @@ const PROJECT_ROOT = path.resolve('.');
   assert.ok(sqlSrc.includes('grant insert on public.tet_preorders to anon;'));
   assert.ok(!sqlSrc.includes('grant select on public.tet_preorders to anon;'), 'anon must never read tet_preorders');
   assert.ok(
-    sqlSrc.includes('jsonb_array_length(items) > 0') && sqlSrc.includes('subtotal >= 0'),
-    'Anon insert tet_preorders RLS must enforce non-empty items and non-negative subtotal'
+    sqlSrc.includes('jsonb_array_length(items) between 1 and 50') &&
+      sqlSrc.includes('subtotal >= 0') &&
+      sqlSrc.includes('enforce_tet_preorder_integrity') &&
+      sqlSrc.includes('trg_enforce_tet_preorder_integrity'),
+    'supabase_schema.sql must enforce RLS bounds and server-side price/rate-limit trigger on tet_preorders'
+  );
+
+  const tetSupaSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/services/tetSupabase.ts'), 'utf8');
+  assert.ok(
+    !tetSupaSrc.includes('uploadedToStorage: false'),
+    'tetSupabase.ts must refuse Base64 DB fallback and require Storage upload'
   );
 
   const sidebarSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/components/layout/Sidebar.tsx'), 'utf8');

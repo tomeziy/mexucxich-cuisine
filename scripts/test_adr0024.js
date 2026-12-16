@@ -366,20 +366,32 @@ const PROJECT_ROOT = path.resolve(__dirname, '..');
 // Block 4: Store Auth Gate & Session Persistence
 // =========================================================================
 {
-  const defaultCfg = createDefaultStoreAuthConfig();
-  const defaultAdminCfg = createDefaultAdminAuthConfig();
-  assert.equal(defaultCfg.requireSignIn, true, 'ADR-0025: requireSignIn defaults to true on unauthenticated devices');
-  assert.equal(defaultCfg.username, 'mexucxich');
-  assert.equal(defaultAdminCfg.username, 'admin');
-  assert.equal(hashStorePassword('mexucxich', 'mexucxich123', 'mxc_salt_v1'), defaultCfg.passwordHash);
+  const rawDefaultCfg = createDefaultStoreAuthConfig();
+  const rawDefaultAdminCfg = createDefaultAdminAuthConfig();
+  assert.equal(rawDefaultCfg.requireSignIn, true, 'ADR-0025: requireSignIn defaults to true on unauthenticated devices');
+  assert.equal(rawDefaultCfg.username, 'mexucxich');
+  assert.equal(rawDefaultCfg.passwordHash, '', 'Security P0: default config must NOT embed hardcoded crackable password hash');
+  assert.equal(rawDefaultAdminCfg.username, 'admin');
+  assert.equal(rawDefaultAdminCfg.passwordHash, '', 'Security P0: default admin config must NOT embed hardcoded password hash');
+
+  // Test-only fixture configs with sample passwords
+  const defaultCfg = {
+    ...rawDefaultCfg,
+    passwordHash: hashStorePassword('mexucxich', 'test_owner_pw_1', 'mxc_salt_v1'),
+  };
+  const defaultAdminCfg = {
+    ...rawDefaultAdminCfg,
+    passwordHash: hashStorePassword('admin', 'test_admin_pw_1', 'mxc_salt_v1'),
+  };
   assert.notEqual(hashStorePassword('mexucxich', 'wrongpass', 'mxc_salt_v1'), defaultCfg.passwordHash);
 
-  assert.equal(verifyStoreCredentials('mexucxich', 'mexucxich123', defaultCfg), true);
-  assert.equal(verifyStoreCredentials('MEXUCXICH@mexucxich.pos', 'mexucxich123', defaultCfg), true);
-  assert.equal(verifyStoreCredentials('hang', 'mexucxich123', defaultCfg), true);
+  assert.equal(verifyStoreCredentials('mexucxich', 'test_owner_pw_1', defaultCfg), true);
+  assert.equal(verifyStoreCredentials('MEXUCXICH@mexucxich.pos', 'test_owner_pw_1', defaultCfg), true);
+  assert.equal(verifyStoreCredentials('hang', 'test_owner_pw_1', defaultCfg), true);
   assert.equal(verifyStoreCredentials('mexucxich', 'wrong', defaultCfg), false);
-  assert.equal(verifyStoreCredentials('stranger', 'mexucxich123', defaultCfg), false);
-  assert.equal(verifyStoreCredentials('admin', 'admin2026', defaultAdminCfg), true);
+  assert.equal(verifyStoreCredentials('mexucxich', 'anything', rawDefaultCfg), false);
+  assert.equal(verifyStoreCredentials('stranger', 'test_owner_pw_1', defaultCfg), false);
+  assert.equal(verifyStoreCredentials('admin', 'test_admin_pw_1', defaultAdminCfg), true);
 
   const t0 = new Date('2026-11-21T10:00:00Z').getTime();
   const session = createStoreAuthSession(defaultCfg, t0);

@@ -91,10 +91,129 @@ create policy "Anon insert tet_preorders" on tet_preorders for insert to anon wi
   and subtotal >= 0
   and deposit_amount >= 0
   and jsonb_typeof(items) = 'array'
-  and jsonb_array_length(items) > 0
-  and length(trim(customer_name)) > 0
-  and length(trim(customer_phone)) >= 8
+  and jsonb_array_length(items) between 1 and 50
+  and length(id) <= 32
+  and length(trim(customer_name)) between 1 and 120
+  and length(trim(customer_phone)) between 8 and 30
+  and length(coalesce(customer_address, '')) <= 300
+  and length(coalesce(note, '')) <= 500
 );
+
+create or replace function public.enforce_tet_preorder_integrity()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_cfg jsonb := '{}'::jsonb;
+  v_has_menu boolean := false;
+  v_tier text := 'preorder';
+  v_deposit_pct numeric := 50;
+  v_clean_phone text := '';
+  v_recent_count integer := 0;
+  v_item jsonb;
+  v_rebuilt_items jsonb := '[]'::jsonb;
+  v_menu record;
+  v_variant jsonb;
+  v_qty numeric;
+  v_unit_price numeric;
+  v_line_total numeric;
+  v_subtotal numeric := 0;
+begin
+  if coalesce(auth.role(), 'anon') <> 'anon' then
+    return NEW;
+  end if;
+
+  select data into v_cfg from public.tet_config where id = 'tet_2027' limit 1;
+  if coalesce((v_cfg->>'isOpen')::boolean, true) = false then
+    raise exception 'Quán hiện đang tạm đóng nhận đơn Tết online.';
+  end if;
+
+  v_clean_phone := regexp_replace(coalesce(NEW.customer_phone, ''), '\D', '', 'g');
+  if length(v_clean_phone) < 8 then
+    raise exception 'Số điện thoại không hợp lệ (cần ít nhất 8 chữ số).';
+  end if;
+
+  select count(*) into v_recent_count
+  from public.tet_preorders
+  where regexp_replace(coalesce(customer_phone, ''), '\D', '', 'g') = v_clean_phone
+    and created_at >= now() - interval '10 minutes';
+
+  if v_recent_count >= 5 then
+    raise exception 'Bạn vừa gửi quá nhiều đơn liên tiếp, vui lòng thử lại sau vài phút hoặc gọi hotline quán.';
+  end if;
+
+  select exists (select 1 from public.tet_menu_items limit 1) into v_has_menu;
+  if not v_has_menu then
+    return NEW;
+  end if;
+
+  v_tier := case when (v_cfg->>'activePriceTier') = 'tet' then 'tet' else 'preorder' end;
+  v_deposit_pct := greatest(0, least(100, coalesce((v_cfg->>'depositPercent')::numeric, 50)));
+
+  for v_item in select * from jsonb_array_elements(coalesce(NEW.items, '[]'::jsonb)) loop
+    select id, stt, name, preorder_price, tet_price, variants, is_active, is_sold_out
+    into v_menu
+    from public.tet_menu_items
+    where id = v_item->>'itemId'
+    limit 1;
+
+    if not found or not v_menu.is_active or v_menu.is_sold_out then
+      raise exception 'Món "%" hiện không còn bán hoặc đã hết hàng.', coalesce(v_item->>'name', v_item->>'itemId');
+    end if;
+
+    v_qty := coalesce((v_item->>'qty')::numeric, 0);
+    if v_qty <= 0 or v_qty > 100 then
+      raise exception 'Số lượng mỗi món phải lớn hơn 0 và tối đa 100.';
+    end if;
+
+    v_unit_price := case when v_tier = 'tet' then v_menu.tet_price else v_menu.preorder_price end;
+
+    if coalesce(v_item->>'variantId', '') <> '' and jsonb_typeof(v_menu.variants) = 'array' then
+      select v into v_variant
+      from jsonb_array_elements(v_menu.variants) as v
+      where v->>'id' = v_item->>'variantId'
+      limit 1;
+      if found then
+        v_unit_price := case
+          when v_tier = 'tet' then coalesce((v_variant->>'tetPrice')::numeric, v_unit_price)
+          else coalesce((v_variant->>'preorderPrice')::numeric, v_unit_price)
+        end;
+      end if;
+    end if;
+
+    v_line_total := round(v_unit_price * v_qty);
+    v_subtotal := v_subtotal + v_line_total;
+    v_rebuilt_items := v_rebuilt_items || jsonb_build_array(
+      v_item || jsonb_build_object(
+        'stt', v_menu.stt,
+        'name', v_menu.name,
+        'unitPrice', v_unit_price,
+        'lineTotal', v_line_total
+      )
+    );
+  end loop;
+
+  NEW.items := v_rebuilt_items;
+  NEW.price_tier := v_tier;
+  NEW.subtotal := v_subtotal;
+  NEW.deposit_amount := case
+    when NEW.payment_preference = 'cod' then 0
+    when NEW.payment_preference = 'full' then v_subtotal
+    when v_deposit_pct = 0 then 0
+    when v_deposit_pct = 100 then v_subtotal
+    else round((v_subtotal * v_deposit_pct / 100.0) / 1000.0) * 1000
+  end;
+
+  return NEW;
+end;
+$$;
+
+drop trigger if exists trg_enforce_tet_preorder_integrity on public.tet_preorders;
+create trigger trg_enforce_tet_preorder_integrity
+  before insert on public.tet_preorders
+  for each row execute function public.enforce_tet_preorder_integrity();
 drop policy if exists "Authenticated full access tet_preorders" on tet_preorders;
 create policy "Authenticated full access tet_preorders" on tet_preorders for all to authenticated using (true) with check (true);
 
@@ -510,39 +629,46 @@ export async function deleteTetPreorderFromCloud(id: string): Promise<{ success:
 }
 
 /**
- * Compress an image file client-side to max 800px JPEG, then upload to Supabase Storage `tet-menu-images`.
- * Falls back cleanly to a compact JPEG data URL if the bucket hasn't been created yet.
+ * Compress an image file client-side to max 800px JPEG, then upload strictly to Supabase Storage `tet-menu-images`.
+ * Refuses to store heavy Base64 data URLs inside the database so mobile 4G loading stays fast and within Supabase egress limits.
  */
 export async function uploadTetDishImage(
   file: File,
   itemId: string
-): Promise<{ url: string; uploadedToStorage: boolean }> {
-  const compressedDataUrl = await compressImageToJpegDataUrl(file, 800, 0.8);
+): Promise<{ success: boolean; url?: string; error?: string }> {
   const client = getSupabaseClient();
   if (!client) {
-    return { url: compressedDataUrl, uploadedToStorage: false };
+    return { success: false, error: 'Chưa kết nối được Supabase.' };
   }
 
   try {
+    const compressedDataUrl = await compressImageToJpegDataUrl(file, 800, 0.8);
     await ensureSupabaseJwtSession();
     const res = await fetch(compressedDataUrl);
     const blob = await res.blob();
     const filePath = `dishes/${itemId}_${Date.now()}.jpg`;
     const { error } = await client.storage.from('tet-menu-images').upload(filePath, blob, {
       contentType: 'image/jpeg',
+      cacheControl: '31536000',
       upsert: true,
     });
-    if (!error) {
-      const { data: pubData } = client.storage.from('tet-menu-images').getPublicUrl(filePath);
-      if (pubData?.publicUrl) {
-        return { url: pubData.publicUrl, uploadedToStorage: true };
-      }
+    if (error) {
+      return {
+        success: false,
+        error: `Upload Storage thất bại (${error.message}). Hãy chắc chắn bạn đã chạy SQL tạo bucket "tet-menu-images" và đang đăng nhập đúng phiên.`,
+      };
     }
-  } catch (e) {
-    console.warn('uploadTetDishImage Storage fallback to compressed data URL:', e);
+    const { data: pubData } = client.storage.from('tet-menu-images').getPublicUrl(filePath);
+    if (pubData?.publicUrl) {
+      return { success: true, url: pubData.publicUrl };
+    }
+    return { success: false, error: 'Không lấy được URL công khai từ Supabase Storage.' };
+  } catch (e: any) {
+    return {
+      success: false,
+      error: e?.message || 'Lỗi tải ảnh lên Supabase Storage.',
+    };
   }
-
-  return { url: compressedDataUrl, uploadedToStorage: false };
 }
 
 function compressImageToJpegDataUrl(file: File, maxDim = 800, quality = 0.8): Promise<string> {
