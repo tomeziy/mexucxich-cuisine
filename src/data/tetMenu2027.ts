@@ -34,6 +34,7 @@ export const DEFAULT_TET_CONFIG: TetStoreConfig = {
   subtitle: 'Trả hàng từ 15 âm đến hết 27 âm (năm nay không có 30 âm)',
   hotline: '0904047976',
   facebookUrl: 'https://www.facebook.com/hoangminhhang',
+  logoUrl: '',
   activePriceTier: 'preorder',
   preorderNote: 'Đặt trước giữ giá ưu đãi và giữ lịch giao đẹp',
   isOpen: true,

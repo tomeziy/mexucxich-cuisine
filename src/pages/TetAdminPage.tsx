@@ -99,14 +99,19 @@ export const TetAdminPage: React.FC = () => {
   const [menuCatFilter, setMenuCatFilter] = useState<string>('ALL');
   const [editingDish, setEditingDish] = useState<TetMenuItem | null>(null);
   const [isUploadingImage, setIsUploadingImage] = useState<boolean>(false);
+  const [isUploadingLogo, setIsUploadingLogo] = useState<boolean>(false);
 
   // POS Receipt preview after 1-click push
   const [receiptOrder, setReceiptOrder] = useState<Order | null>(null);
 
+  // Dedicated static multi-page URL (`/dat-tet/`) so Messenger/Zalo link previews show Tết 2027 branding & logo
   const publicLink = useMemo(() => {
-    if (typeof window === 'undefined') return '#/dat-tet';
-    const base = window.location.href.split('#')[0];
-    return `${base}#/dat-tet`;
+    if (typeof window === 'undefined') return 'dat-tet/';
+    const origin = window.location.origin;
+    let pathname = window.location.pathname || '/';
+    pathname = pathname.replace(/\/index\.html$/i, '/');
+    if (!pathname.endsWith('/')) pathname += '/';
+    return `${origin}${pathname}dat-tet/`;
   }, []);
 
   const showToast = (msg: string) => {
@@ -469,6 +474,26 @@ export const TetAdminPage: React.FC = () => {
       showToast(err?.message || 'Không tải được ảnh');
     } finally {
       setIsUploadingImage(false);
+    }
+  };
+
+  const handleBrandLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setIsUploadingLogo(true);
+    try {
+      const res = await uploadTetDishImage(file, 'tet_brand_logo');
+      if (!res.success || !res.url) {
+        showToast(res.error || 'Không upload được Logo Tết lên Supabase Storage!');
+        return;
+      }
+      const nextCfg = { ...config, logoUrl: res.url };
+      await handleSaveConfig(nextCfg);
+      showToast('Đã cập nhật Logo Tết mới cho trang khách!');
+    } catch (err: any) {
+      showToast(err?.message || 'Không tải được Logo Tết');
+    } finally {
+      setIsUploadingLogo(false);
     }
   };
 
@@ -1199,6 +1224,50 @@ export const TetAdminPage: React.FC = () => {
                   onChange={e => setConfig(c => ({ ...c, bankAccountName: e.target.value }))}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold"
                 />
+              </div>
+              <div className="md:col-span-3 bg-amber-50/60 border border-amber-200 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-14 h-14 rounded-xl border-2 border-amber-400 bg-red-900 overflow-hidden shrink-0 flex items-center justify-center">
+                    <img
+                      src={(config.logoUrl || '').trim() || `${(import.meta as any).env?.BASE_URL || '/'}tet-logo.png`}
+                      alt="Logo Tết"
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <label className="font-extrabold text-amber-950 block">
+                      Logo Tết hiển thị trên đầu trang đặt hàng
+                    </label>
+                    <input
+                      type="text"
+                      value={config.logoUrl || ''}
+                      onChange={e => setConfig(c => ({ ...c, logoUrl: e.target.value }))}
+                      placeholder="Đang dùng Logo Tết 2027 mặc định (hoặc dán link / tải ảnh mới)"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-amber-200 bg-white text-[11px]"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <label className="px-3 py-2 rounded-xl bg-red-700 hover:bg-red-800 text-white font-bold cursor-pointer flex items-center gap-1.5">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{isUploadingLogo ? 'Đang tải...' : 'Thay Logo Tết'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleBrandLogoUpload}
+                      className="hidden"
+                    />
+                  </label>
+                  {config.logoUrl && (
+                    <button
+                      type="button"
+                      onClick={() => handleSaveConfig({ ...config, logoUrl: '' })}
+                      className="px-2.5 py-2 rounded-xl border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-bold"
+                    >
+                      Dùng mặc định
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
 

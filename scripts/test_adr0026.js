@@ -183,6 +183,18 @@ const PROJECT_ROOT = path.resolve('.');
   const sidebarSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/components/layout/Sidebar.tsx'), 'utf8');
   assert.ok(sidebarSrc.includes("to: '/tet'"), 'Sidebar must include /tet navigation');
 
+  const datTetHtml = fs.readFileSync(path.join(PROJECT_ROOT, 'dat-tet/index.html'), 'utf8');
+  assert.ok(
+    datTetHtml.includes('Đặt Đồ Tết 2027') &&
+      datTetHtml.includes('tet-share-banner.png') &&
+      datTetHtml.includes('og:title'),
+    'dat-tet/index.html must include Tết OpenGraph metadata for Messenger/Zalo previews'
+  );
+  const viteCfg = fs.readFileSync(path.join(PROJECT_ROOT, 'vite.config.ts'), 'utf8');
+  assert.ok(viteCfg.includes("dat-tet/index.html"), 'vite.config.ts must build dat-tet/index.html entry point');
+  assert.ok(fs.existsSync(path.join(PROJECT_ROOT, 'public/tet-logo.png')), 'public/tet-logo.png must exist');
+  assert.ok(fs.existsSync(path.join(PROJECT_ROOT, 'public/tet-share-banner.png')), 'public/tet-share-banner.png must exist');
+
   console.log('PASS Block 3: Route isolation, RLS security & navigation contracts verified.');
 }
 

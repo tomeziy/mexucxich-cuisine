@@ -37,6 +37,7 @@ export interface TetStoreConfig {
   subtitle: string;
   hotline: string;
   facebookUrl: string;
+  logoUrl?: string;
   activePriceTier: TetPriceTier;
   preorderNote: string;
   isOpen: boolean;

@@ -132,6 +132,27 @@ export const TetOrderPage: React.FC = () => {
   const [confirmedSavedToCloud, setConfirmedSavedToCloud] = useState<boolean>(true);
   const [copiedField, setCopiedField] = useState<string>('');
   const [showPlainBillText, setShowPlainBillText] = useState<boolean>(false);
+  const [logoLoadError, setLogoLoadError] = useState<boolean>(false);
+
+  const resolvedLogoUrl = useMemo(() => {
+    const custom = (config.logoUrl || '').trim();
+    if (custom) return custom;
+    const base = (import.meta as any).env?.BASE_URL || '/';
+    return `${base.endsWith('/') ? base : `${base}/`}tet-logo.png`;
+  }, [config.logoUrl]);
+
+  useEffect(() => {
+    setLogoLoadError(false);
+  }, [resolvedLogoUrl]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const prevTitle = document.title;
+    document.title = `${config.campaignTitle || 'Đặt Đồ Tết 2027'} | Mexucxich Cuisine`;
+    return () => {
+      document.title = prevTitle;
+    };
+  }, [config.campaignTitle]);
 
   // Saved past bills on customer's phone
   const [myOrders, setMyOrders] = useState<SavedTetOrder[]>(() => {
@@ -793,21 +814,35 @@ export const TetOrderPage: React.FC = () => {
       <header className="bg-gradient-to-r from-red-800 via-red-700 to-amber-700 text-white shadow-lg">
         <div className="max-w-7xl mx-auto px-3 sm:px-5 py-4 sm:py-5">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-400 text-red-950 text-[11px] font-black uppercase tracking-wider shadow-xs">
-                  <Sparkles className="w-3 h-3" /> Tết Đinh Mùi 2027
-                </span>
-                <span className="text-xs font-bold bg-white/15 px-2.5 py-0.5 rounded-full">
-                  {activeTier === 'preorder' ? 'Đang áp dụng: Giá đặt trước ưu đãi' : 'Đang áp dụng: Giá Tết'}
-                </span>
+            <div className="flex items-center gap-3 sm:gap-4">
+              <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl border-2 border-amber-300/90 bg-red-950/60 overflow-hidden shadow-md shrink-0 flex items-center justify-center">
+                {!logoLoadError ? (
+                  <img
+                    src={resolvedLogoUrl}
+                    alt="Logo Tết Mexucxich Cuisine"
+                    onError={() => setLogoLoadError(true)}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <span className="text-3xl">🧧</span>
+                )}
               </div>
-              <h1 className="text-lg sm:text-2xl font-black tracking-tight leading-snug">
-                {config.campaignTitle}
-              </h1>
-              <p className="text-xs sm:text-sm text-amber-100 font-medium">
-                {config.subtitle}
-              </p>
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-400 text-red-950 text-[11px] font-black uppercase tracking-wider shadow-xs">
+                    <Sparkles className="w-3 h-3" /> Tết Đinh Mùi 2027
+                  </span>
+                  <span className="text-xs font-bold bg-white/15 px-2.5 py-0.5 rounded-full">
+                    {activeTier === 'preorder' ? 'Đang áp dụng: Giá đặt trước ưu đãi' : 'Đang áp dụng: Giá Tết'}
+                  </span>
+                </div>
+                <h1 className="text-lg sm:text-2xl font-black tracking-tight leading-snug">
+                  {config.campaignTitle}
+                </h1>
+                <p className="text-xs sm:text-sm text-amber-100 font-medium">
+                  {config.subtitle}
+                </p>
+              </div>
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
