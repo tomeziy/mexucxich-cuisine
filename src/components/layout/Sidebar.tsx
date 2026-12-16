@@ -1,6 +1,6 @@
 import React from 'react';
 import { NavLink } from 'react-router-dom';
-import { ShoppingCart, Package, BarChart3, Users, Settings } from 'lucide-react';
+import { ShoppingCart, Package, BarChart3, Users, Settings, Gift } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 
 export const Sidebar: React.FC = () => {
@@ -10,6 +10,7 @@ export const Sidebar: React.FC = () => {
 
   const navItems = [
     { to: '/', label: 'Bán hàng (POS)', icon: ShoppingCart, end: true },
+    { to: '/tet', label: 'Đặt Tết 2027', icon: Gift },
     { to: '/products', label: 'Kho & Sản phẩm', icon: Package },
     { to: '/reports', label: 'Báo cáo & Đơn hàng', icon: BarChart3 },
     { to: '/customers', label: 'Khách & Công nợ', icon: Users, badge: totalDebtCount > 0 ? totalDebtCount : undefined },

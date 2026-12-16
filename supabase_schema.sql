@@ -213,3 +213,97 @@ begin
   begin alter publication supabase_realtime add table public.debt_payments; exception when duplicate_object then null; end;
   begin alter publication supabase_realtime add table public.store_settings; exception when duplicate_object then null; end;
 end $$;
+
+-- 10. HỆ THỐNG ĐẶT ĐỒ TẾT CÔNG KHAI & QUẢN LÝ ĐƠN TẾT (ADR-0026)
+create table if not exists tet_config (
+  id text primary key default 'tet_2027',
+  data jsonb not null,
+  updated_at timestamptz default now()
+);
+
+create table if not exists tet_menu_items (
+  id text primary key,
+  stt integer default 0,
+  name text not null,
+  category text not null,
+  unit text default '',
+  preorder_price numeric default 0,
+  tet_price numeric default 0,
+  description text default '',
+  image_url text default '',
+  emoji text default '🧧',
+  variants jsonb default '[]'::jsonb,
+  is_active boolean default true,
+  is_sold_out boolean default false,
+  updated_at timestamptz default now()
+);
+
+create table if not exists tet_preorders (
+  id text primary key,
+  created_at timestamptz default now(),
+  updated_at timestamptz default now(),
+  customer_name text not null,
+  customer_phone text not null,
+  customer_address text default '',
+  delivery_date_lunar text not null,
+  delivery_date_solar text default '',
+  delivery_time_slot text default '',
+  items jsonb not null default '[]'::jsonb,
+  price_tier text default 'preorder',
+  subtotal numeric default 0,
+  deposit_amount numeric default 0,
+  deposit_paid boolean default false,
+  payment_preference text default 'deposit',
+  note text default '',
+  status text default 'new',
+  linked_pos_order_id text
+);
+
+revoke all on public.tet_config from anon;
+revoke all on public.tet_menu_items from anon;
+revoke all on public.tet_preorders from anon;
+
+grant select on public.tet_config to anon;
+grant select on public.tet_menu_items to anon;
+grant insert on public.tet_preorders to anon;
+
+grant select, insert, update, delete on public.tet_config to authenticated, service_role;
+grant select, insert, update, delete on public.tet_menu_items to authenticated, service_role;
+grant select, insert, update, delete on public.tet_preorders to authenticated, service_role;
+
+alter table tet_config enable row level security;
+alter table tet_menu_items enable row level security;
+alter table tet_preorders enable row level security;
+
+drop policy if exists "Anon read tet_config" on tet_config;
+create policy "Anon read tet_config" on tet_config for select to anon using (true);
+drop policy if exists "Authenticated full access tet_config" on tet_config;
+create policy "Authenticated full access tet_config" on tet_config for all to authenticated using (true) with check (true);
+
+drop policy if exists "Anon read active tet_menu_items" on tet_menu_items;
+create policy "Anon read active tet_menu_items" on tet_menu_items for select to anon using (is_active = true);
+drop policy if exists "Authenticated full access tet_menu_items" on tet_menu_items;
+create policy "Authenticated full access tet_menu_items" on tet_menu_items for all to authenticated using (true) with check (true);
+
+drop policy if exists "Anon insert tet_preorders" on tet_preorders;
+create policy "Anon insert tet_preorders" on tet_preorders for insert to anon with check (
+  status = 'new' and deposit_paid = false and linked_pos_order_id is null
+);
+drop policy if exists "Authenticated full access tet_preorders" on tet_preorders;
+create policy "Authenticated full access tet_preorders" on tet_preorders for all to authenticated using (true) with check (true);
+
+do $$
+begin
+  begin alter publication supabase_realtime add table public.tet_config; exception when duplicate_object then null; end;
+  begin alter publication supabase_realtime add table public.tet_menu_items; exception when duplicate_object then null; end;
+  begin alter publication supabase_realtime add table public.tet_preorders; exception when duplicate_object then null; end;
+end $$;
+
+insert into storage.buckets (id, name, public)
+values ('tet-menu-images', 'tet-menu-images', true)
+on conflict (id) do update set public = true;
+
+drop policy if exists "Public read tet menu images" on storage.objects;
+create policy "Public read tet menu images" on storage.objects for select to anon, authenticated using (bucket_id = 'tet-menu-images');
+drop policy if exists "Authenticated upload tet menu images" on storage.objects;
+create policy "Authenticated upload tet menu images" on storage.objects for all to authenticated using (bucket_id = 'tet-menu-images') with check (bucket_id = 'tet-menu-images');

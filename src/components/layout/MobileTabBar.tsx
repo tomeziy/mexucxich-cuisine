@@ -1,6 +1,6 @@
 import React from 'react';
 import { NavLink } from 'react-router-dom';
-import { ShoppingCart, Package, BarChart3, Users, Settings } from 'lucide-react';
+import { ShoppingCart, Package, BarChart3, Users, Settings, Gift } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 
 export const MobileTabBar: React.FC = () => {
@@ -9,6 +9,7 @@ export const MobileTabBar: React.FC = () => {
 
   const tabs = [
     { to: '/', label: 'Bán hàng', icon: ShoppingCart, end: true },
+    { to: '/tet', label: 'Đặt Tết', icon: Gift },
     { to: '/products', label: 'Kho hàng', icon: Package },
     { to: '/reports', label: 'Báo cáo', icon: BarChart3 },
     { to: '/customers', label: 'Công nợ', icon: Users, badge: totalDebtCount > 0 ? totalDebtCount : undefined },

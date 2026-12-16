@@ -115,3 +115,5 @@ export interface CloudConfig {
   autoSync: boolean;
   lastSyncedAt?: string;
 }
+
+export * from './tet';
