@@ -2259,6 +2259,72 @@ grant execute on function public.update_tet_preorder_by_token(
   text, text, text, text, text, text, text, text, text, jsonb, text
 ) to anon, authenticated;
 
+create or replace function public.cancel_tet_preorder_by_token(
+  p_order_id text,
+  p_edit_token text,
+  p_reason text default ''
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_order public.tet_preorders%rowtype;
+  v_note text;
+begin
+  if length(trim(coalesce(p_order_id, ''))) = 0 or length(coalesce(p_edit_token, '')) < 16 then
+    raise exception 'Mã xác thực hủy đơn không hợp lệ.';
+  end if;
+
+  select * into v_order from public.tet_preorders where id = p_order_id limit 1;
+  if not found then
+    raise exception 'Không tìm thấy đơn đặt Tết này trên hệ thống.';
+  end if;
+
+  if coalesce(v_order.edit_token, '') = '' or v_order.edit_token <> p_edit_token then
+    raise exception 'Bạn không có quyền hủy đơn này hoặc mã bảo mật không khớp.';
+  end if;
+
+  if v_order.status = 'cancelled' then
+    return jsonb_build_object('id', v_order.id, 'status', 'cancelled', 'alreadyCancelled', true);
+  end if;
+
+  if v_order.linked_pos_order_id is not null or v_order.status not in ('new', 'confirmed') then
+    raise exception 'Đơn đã được quán chốt vào hệ thống bán hàng. Vui lòng nhắn trực tiếp cho Hằng để hủy đơn.';
+  end if;
+
+  v_note := trim(coalesce(v_order.note, ''));
+  if length(trim(coalesce(p_reason, ''))) > 0 then
+    v_note := left(
+      case when v_note = '' then '[Khách tự hủy: ' || trim(p_reason) || ']'
+           else v_note || ' | [Khách tự hủy: ' || trim(p_reason) || ']' end,
+      500
+    );
+  else
+    v_note := left(
+      case when v_note = '' then '[Khách tự hủy trên web]'
+           else v_note || ' | [Khách tự hủy trên web]' end,
+      500
+    );
+  end if;
+
+  update public.tet_preorders
+  set status = 'cancelled',
+      note = v_note,
+      updated_at = now()
+  where id = v_order.id;
+
+  return jsonb_build_object(
+    'id', v_order.id,
+    'status', 'cancelled',
+    'updatedAt', now()
+  );
+end;
+$$;
+
+grant execute on function public.cancel_tet_preorder_by_token(text, text, text) to anon, authenticated;
+
 do $$
 begin
   begin alter publication supabase_realtime add table public.tet_config; exception when duplicate_object then null; end;

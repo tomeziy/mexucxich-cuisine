@@ -248,11 +248,13 @@ const PROJECT_ROOT = path.resolve('.');
   const rootSql = fs.readFileSync(path.join(PROJECT_ROOT, 'supabase_schema.sql'), 'utf8');
   const docsSql = fs.readFileSync(path.join(PROJECT_ROOT, 'docs/supabase_schema.sql'), 'utf8');
   const supaTs = fs.readFileSync(path.join(PROJECT_ROOT, 'src/services/tetSupabase.ts'), 'utf8');
+  const mainSupaTs = fs.readFileSync(path.join(PROJECT_ROOT, 'src/services/supabase.ts'), 'utf8');
 
   for (const [label, src] of [
     ['supabase_schema.sql', rootSql],
     ['docs/supabase_schema.sql', docsSql],
     ['src/services/tetSupabase.ts', supaTs],
+    ['src/services/supabase.ts', mainSupaTs],
   ]) {
     assert.ok(src.includes('delivery_method'), `${label} must include delivery_method`);
     assert.ok(src.includes('edit_token'), `${label} must include edit_token`);
@@ -260,6 +262,10 @@ const PROJECT_ROOT = path.resolve('.');
     assert.ok(
       src.includes('update_tet_preorder_by_token'),
       `${label} must define update_tet_preorder_by_token RPC`
+    );
+    assert.ok(
+      src.includes('cancel_tet_preorder_by_token'),
+      `${label} must define cancel_tet_preorder_by_token RPC`
     );
   }
 
@@ -271,6 +277,10 @@ const PROJECT_ROOT = path.resolve('.');
   assert.ok(orderPageSrc.includes('pickup_doi_can') && orderPageSrc.includes('pickup_long_bien'), 'Must support Đội Cấn & Long Biên pickup options');
   assert.ok(orderPageSrc.includes('renderTetBillK80Image'), 'Must support K80 PNG bill image rendering');
   assert.ok(orderPageSrc.includes('updatePublicTetPreorderByToken'), 'Must support post-submit Edit Bill');
+  assert.ok(orderPageSrc.includes('cancelPublicTetPreorderByToken'), 'Must support token-verified Cloud bill cancellation');
+  assert.ok(orderPageSrc.includes('handleClearDraftBill'), 'Must support clearing draft bill');
+  assert.ok(orderPageSrc.includes('handleCancelSubmittedOrder'), 'Must support cancelling submitted bill');
+  assert.ok(orderPageSrc.includes('handleRemoveOrderFromLocalHistory'), 'Must support removing bill from local history');
   assert.ok(orderPageSrc.includes('freeShipProgress'), 'Must display free-ship progress nudge');
 
   const adminPageSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/pages/TetAdminPage.tsx'), 'utf8');

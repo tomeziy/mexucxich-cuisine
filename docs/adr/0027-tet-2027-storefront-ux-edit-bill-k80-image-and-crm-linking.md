@@ -13,8 +13,8 @@ Following live rollout of the Tết 2027 Pre-order storefront (ADR-0026), owner 
 ## Decisions
 1. **Inline Multi-Variant Controls Inside Cards (Option 1B):**
    - Preserve the 79 STT catalog while rendering every variant row directly inside its dish card with independent `- / qty / +` buttons so customers can mix multiple Pizza flavors or pack sizes in consecutive 1-tap actions.
-2. **Customer Edit Bill via Browser Edit Token & Guarded RPC (Option 2A):**
-   - Generate a client-side `editToken` per submitted `TetPreorder` (stored in the customer's browser order history) and expose a `SECURITY DEFINER` Postgres RPC `update_tet_preorder_by_token` that recalculates authoritative prices and permits updates only while `status IN ('new', 'confirmed')` and `linked_pos_order_id IS NULL`. Owner Hằng can also edit any non-cancelled Tết Pre-order directly in POS `/tet`.
+2. **Customer Edit & Cancel Bill via Browser Edit Token & Guarded RPC (Option 2A):**
+   - Generate a client-side `editToken` per submitted `TetPreorder` (stored in the customer's browser order history) and expose `SECURITY DEFINER` Postgres RPCs `update_tet_preorder_by_token` and `cancel_tet_preorder_by_token` that recalculate authoritative prices and permit updates or soft-cancellation (`status = 'cancelled'`) only while `status IN ('new', 'confirmed')` and `linked_pos_order_id IS NULL`; customers can also clear draft carts (`Xóa hết`) and remove cancelled entries from local browser history. Owner Hằng can also edit any non-cancelled Tết Pre-order directly in POS `/tet`.
 3. **Monochrome K80 Thermal-Ready PNG Bill Image (Option 3A):**
    - Render a 576px high-contrast white-background / black-ink Canvas 2D PNG bill (`src/utils/tetBillImage.ts`) mirroring `ThermalReceipt` layout (with self-pickup / delivery address callout, decimal quantities, subtotal, and Free-Ship Threshold note), zero external dependencies, downloadable or long-press savable on iOS/Messenger WebViews.
 4. **POS-Side Smart CRM Customer Resolution (Option 4A):**

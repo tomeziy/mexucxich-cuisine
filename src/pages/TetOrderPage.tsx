@@ -22,6 +22,7 @@ import {
   Edit2,
   Truck,
   Store,
+  XCircle,
 } from 'lucide-react';
 import type {
   TetDeliveryMethod,
@@ -33,6 +34,7 @@ import type {
 } from '../types/tet';
 import { DEFAULT_TET_CONFIG, INITIAL_TET_MENU_2027, TET_CATEGORIES } from '../data/tetMenu2027';
 import {
+  cancelPublicTetPreorderByToken,
   fetchPublicTetStorefront,
   submitPublicTetPreorder,
   updatePublicTetPreorderByToken,
@@ -288,6 +290,8 @@ export const TetOrderPage: React.FC = () => {
   } | null>(null);
   const [billImageUrl, setBillImageUrl] = useState<string>('');
   const [billImageFilename, setBillImageFilename] = useState<string>('Bill_Tet_Mexucxich.png');
+  const [isCancelling, setIsCancelling] = useState<boolean>(false);
+  const [cancelFeedback, setCancelFeedback] = useState<string>('');
 
   const resolvedLogoUrl = useMemo(() => {
     const custom = (config.logoUrl || '').trim();
@@ -785,8 +789,96 @@ export const TetOrderPage: React.FC = () => {
     }
   };
 
+  const handleClearDraftBill = () => {
+    if (cart.length === 0 && !editingOrderMeta) return;
+    if (!window.confirm('Xóa toàn bộ món đang chọn trong bill?')) return;
+    setCart([]);
+    localStorage.removeItem(DRAFT_CART_KEY);
+    setEditingOrderMeta(null);
+    setOrderNote('');
+    setSubmitError('');
+  };
+
+  const handleRemoveOrderFromLocalHistory = (orderId: string) => {
+    setMyOrders(prev => {
+      const next = prev.filter(o => o.id !== orderId);
+      try {
+        localStorage.setItem(MY_ORDERS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+    if (confirmedOrder?.id === orderId) {
+      setConfirmedOrder(null);
+      setCancelFeedback('');
+    }
+  };
+
+  const handleCancelSubmittedOrder = async (ord: SavedTetOrder) => {
+    if (ord.status === 'cancelled') return;
+    if (
+      !window.confirm(
+        `Bạn chắc chắn muốn hủy Bill #${ord.id}? Sau khi hủy đơn sẽ không được chuẩn bị nữa.`
+      )
+    ) {
+      return;
+    }
+
+    setCancelFeedback('');
+    setIsCancelling(true);
+    let rpcMissing = false;
+
+    if (ord.editToken && ord._savedToCloud !== false) {
+      const res = await cancelPublicTetPreorderByToken(ord.id, ord.editToken);
+      if (!res.success && !res.rpcMissing) {
+        setIsCancelling(false);
+        const msg =
+          res.error ||
+          'Không hủy được đơn trên hệ thống. Bạn vui lòng nhắn trực tiếp cho Hằng nhé!';
+        setCancelFeedback(msg);
+        window.alert(msg);
+        return;
+      }
+      rpcMissing = Boolean(res.rpcMissing);
+    }
+
+    const cancelledAt = new Date().toISOString();
+    const updatedOrder: SavedTetOrder = {
+      ...ord,
+      status: 'cancelled',
+      updatedAt: cancelledAt,
+    };
+
+    setMyOrders(prev => {
+      const next = prev.map(o => (o.id === ord.id ? updatedOrder : o));
+      try {
+        localStorage.setItem(MY_ORDERS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+
+    if (confirmedOrder?.id === ord.id) {
+      setConfirmedOrder(updatedOrder);
+    }
+    if (editingOrderMeta?.id === ord.id) {
+      setEditingOrderMeta(null);
+      setCart([]);
+      localStorage.removeItem(DRAFT_CART_KEY);
+    }
+
+    setIsCancelling(false);
+    setCancelFeedback(
+      rpcMissing
+        ? `Đã đánh dấu hủy trên máy. Để chắc chắn, bạn nhắn báo Hằng mã #${ord.id} giúp shop nhé!`
+        : `Đã hủy đơn #${ord.id} thành công trên hệ thống bếp.`
+    );
+  };
+
   // =========================================================================
-  // CONFIRMED ORDER BILL + K80 PNG IMAGE + EDIT BILL VIEW
+  // CONFIRMED ORDER BILL + K80 PNG IMAGE + EDIT/CANCEL BILL VIEW
   // =========================================================================
   if (confirmedOrder) {
     const messengerText = formatTetBillForMessenger(confirmedOrder, config);
@@ -795,6 +887,7 @@ export const TetOrderPage: React.FC = () => {
       config.freeShipThreshold || 2000000
     );
     const isConfirmedPickup = isPickupDeliveryMethod(confirmedOrder.deliveryMethod);
+    const isConfirmedCancelled = confirmedOrder.status === 'cancelled';
 
     return (
       <div className="min-h-screen bg-gradient-to-b from-red-50 via-amber-50/40 to-stone-50 pb-12">
@@ -811,7 +904,10 @@ export const TetOrderPage: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={() => setConfirmedOrder(null)}
+              onClick={() => {
+                setConfirmedOrder(null);
+                setCancelFeedback('');
+              }}
               className="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-bold transition"
             >
               Về Menu
@@ -820,41 +916,98 @@ export const TetOrderPage: React.FC = () => {
         </div>
 
         <div className="max-w-2xl mx-auto px-3 sm:px-4 pt-5 space-y-4">
-          <div className="bg-white rounded-2xl border border-emerald-200 shadow-sm p-4 sm:p-5 text-center space-y-2">
-            <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto">
-              <CheckCircle2 className="w-7 h-7" />
+          {isConfirmedCancelled ? (
+            <div className="bg-white rounded-2xl border-2 border-rose-200 shadow-sm p-4 sm:p-5 text-center space-y-2">
+              <div className="w-12 h-12 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
+                <XCircle className="w-7 h-7" />
+              </div>
+              <h2 className="text-lg sm:text-xl font-extrabold text-rose-900">
+                Đơn #{confirmedOrder.id} đã được hủy
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-600">
+                {cancelFeedback ||
+                  'Đơn này đã được hủy và sẽ không còn tính trong danh sách chuẩn bị hàng của shop.'}
+              </p>
             </div>
-            <h2 className="text-lg sm:text-xl font-extrabold text-slate-900">
-              Đã ghi nhận Bill đặt Tết #{confirmedOrder.id}!
-            </h2>
-            <p className="text-xs sm:text-sm text-slate-600">
-              {confirmedSavedToCloud
-                ? 'Đơn đã gửi về hệ thống bếp Mexucxich Cuisine. Hãy tải ảnh Bill bên dưới gửi vào inbox để shop chốt đơn & giao/thu tiền trực tiếp nhé!'
-                : 'Bill đã được tạo xong! Hãy tải ảnh Bill hoặc copy nội dung bên dưới gửi inbox cho Hằng xác nhận ngay nhé.'}
-            </p>
-          </div>
+          ) : (
+            <div className="bg-white rounded-2xl border border-emerald-200 shadow-sm p-4 sm:p-5 text-center space-y-2">
+              <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto">
+                <CheckCircle2 className="w-7 h-7" />
+              </div>
+              <h2 className="text-lg sm:text-xl font-extrabold text-slate-900">
+                Đã ghi nhận Bill đặt Tết #{confirmedOrder.id}!
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-600">
+                {confirmedSavedToCloud
+                  ? 'Đơn đã gửi về hệ thống bếp Mexucxich Cuisine. Hãy tải ảnh Bill bên dưới gửi vào inbox để shop chốt đơn & giao/thu tiền trực tiếp nhé!'
+                  : 'Bill đã được tạo xong! Hãy tải ảnh Bill hoặc copy nội dung bên dưới gửi inbox cho Hằng xác nhận ngay nhé.'}
+              </p>
+            </div>
+          )}
 
-          {/* Primary Action Strip: Download K80 Bill Image + Edit Bill */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              disabled={!billImageUrl}
-              onClick={() => downloadTetBillImage(billImageUrl, billImageFilename)}
-              className="py-3.5 px-4 rounded-2xl bg-gradient-to-r from-red-700 to-amber-600 hover:from-red-800 hover:to-amber-700 disabled:opacity-50 text-white font-black text-sm shadow-md flex items-center justify-center gap-2 transition active:scale-95"
-            >
-              <Download className="w-4 h-4" />
-              <span>Tải ảnh Bill về máy (gửi shop in luôn)</span>
-            </button>
+          {cancelFeedback && !isConfirmedCancelled && (
+            <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold">
+              {cancelFeedback}
+            </div>
+          )}
 
-            <button
-              type="button"
-              onClick={() => startEditingSavedOrder(confirmedOrder)}
-              className="py-3.5 px-4 rounded-2xl bg-white border-2 border-amber-500 hover:bg-amber-50 text-amber-950 font-black text-sm shadow-xs flex items-center justify-center gap-2 transition active:scale-95"
-            >
-              <Edit2 className="w-4 h-4 text-amber-700" />
-              <span>Chỉnh sửa đơn này</span>
-            </button>
-          </div>
+          {/* Primary Action Strip: Download + Edit + Cancel (Active) OR Delete History + New Order (Cancelled) */}
+          {isConfirmedCancelled ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => handleRemoveOrderFromLocalHistory(confirmedOrder.id)}
+                className="py-3.5 px-4 rounded-2xl bg-white border-2 border-rose-300 hover:bg-rose-50 text-rose-700 font-black text-sm shadow-xs flex items-center justify-center gap-2 transition active:scale-95"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>Xóa khỏi lịch sử máy</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmedOrder(null);
+                  setCancelFeedback('');
+                  setOrderNote('');
+                }}
+                className="py-3.5 px-4 rounded-2xl bg-gradient-to-r from-red-700 to-amber-600 text-white font-black text-sm shadow-md flex items-center justify-center gap-2 transition active:scale-95"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>Đặt đơn mới</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <button
+                type="button"
+                disabled={!billImageUrl}
+                onClick={() => downloadTetBillImage(billImageUrl, billImageFilename)}
+                className="sm:col-span-1 py-3.5 px-3 rounded-2xl bg-gradient-to-r from-red-700 to-amber-600 hover:from-red-800 hover:to-amber-700 disabled:opacity-50 text-white font-black text-xs sm:text-sm shadow-md flex items-center justify-center gap-1.5 transition active:scale-95"
+              >
+                <Download className="w-4 h-4 shrink-0" />
+                <span>Tải ảnh Bill</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => startEditingSavedOrder(confirmedOrder)}
+                className="py-3.5 px-3 rounded-2xl bg-white border-2 border-amber-500 hover:bg-amber-50 text-amber-950 font-black text-xs sm:text-sm shadow-xs flex items-center justify-center gap-1.5 transition active:scale-95"
+              >
+                <Edit2 className="w-4 h-4 text-amber-700 shrink-0" />
+                <span>Chỉnh sửa đơn</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isCancelling}
+                onClick={() => handleCancelSubmittedOrder(confirmedOrder)}
+                className="py-3.5 px-3 rounded-2xl bg-white border-2 border-rose-300 hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-black text-xs sm:text-sm shadow-xs flex items-center justify-center gap-1.5 transition active:scale-95"
+              >
+                <XCircle className="w-4 h-4 shrink-0" />
+                <span>{isCancelling ? 'Đang hủy...' : 'Hủy đơn này'}</span>
+              </button>
+            </div>
+          )}
 
           {/* Styled Interactive Bill Card */}
           <div className="bg-white rounded-2xl border-2 border-amber-300 shadow-md overflow-hidden">
@@ -953,7 +1106,7 @@ export const TetOrderPage: React.FC = () => {
           </div>
 
           {/* Monochrome K80 PNG Preview for direct saving / iOS long-press */}
-          {billImageUrl && (
+          {!isConfirmedCancelled && billImageUrl && (
             <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div>
@@ -1443,9 +1596,20 @@ export const TetOrderPage: React.FC = () => {
                 </div>
               </div>
               {cartWithLivePrices.length > 0 && (
-                <span className="bg-white text-red-700 font-black text-xs px-2.5 py-1 rounded-full">
-                  {formatDisplayQty(totalItemsCount)} phần
-                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleClearDraftBill}
+                    className="px-2 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[11px] font-bold flex items-center gap-1 transition"
+                    title="Xóa toàn bộ món đang chọn"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Xóa hết</span>
+                  </button>
+                  <span className="bg-white text-red-700 font-black text-xs px-2.5 py-1 rounded-full">
+                    {formatDisplayQty(totalItemsCount)} phần
+                  </span>
+                </div>
               )}
             </div>
 
@@ -1920,37 +2084,79 @@ export const TetOrderPage: React.FC = () => {
               </button>
             </div>
             <div className="space-y-2">
-              {myOrders.map(ord => (
-                <div
-                  key={ord.id}
-                  className="w-full p-3 rounded-xl border border-slate-200 hover:border-red-400 flex items-center justify-between gap-2 transition"
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfirmedOrder(ord);
-                      setConfirmedSavedToCloud(ord._savedToCloud !== false);
-                      setShowPlainBillText(ord._savedToCloud === false);
-                      setShowHistoryModal(false);
-                    }}
-                    className="flex-1 text-left min-w-0"
+              {myOrders.map(ord => {
+                const isOrdCancelled = ord.status === 'cancelled';
+                return (
+                  <div
+                    key={ord.id}
+                    className={`w-full p-3 rounded-xl border flex items-center justify-between gap-2 transition ${
+                      isOrdCancelled
+                        ? 'border-rose-200 bg-rose-50/40'
+                        : 'border-slate-200 hover:border-red-400'
+                    }`}
                   >
-                    <p className="font-extrabold text-sm text-slate-900">#{ord.id}</p>
-                    <p className="text-xs text-slate-500">
-                      {ord.deliveryDateLunar} ({ord.deliveryDateSolar}) • {ord.items.length} món •{' '}
-                      <b className="text-red-700">{formatVND(ord.subtotal)}</b>
-                    </p>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => startEditingSavedOrder(ord)}
-                    className="px-2.5 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 font-extrabold text-xs flex items-center gap-1 shrink-0"
-                  >
-                    <Edit2 className="w-3 h-3" />
-                    <span>Sửa đơn</span>
-                  </button>
-                </div>
-              ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmedOrder(ord);
+                        setConfirmedSavedToCloud(ord._savedToCloud !== false);
+                        setShowPlainBillText(ord._savedToCloud === false);
+                        setCancelFeedback('');
+                        setShowHistoryModal(false);
+                      }}
+                      className="flex-1 text-left min-w-0"
+                    >
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <p className={`font-extrabold text-sm ${isOrdCancelled ? 'line-through text-slate-500' : 'text-slate-900'}`}>
+                          #{ord.id}
+                        </p>
+                        {isOrdCancelled && (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-bold">
+                            Đã hủy
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-500">
+                        {ord.deliveryDateLunar} ({ord.deliveryDateSolar}) • {ord.items.length} món •{' '}
+                        <b className="text-red-700">{formatVND(ord.subtotal)}</b>
+                      </p>
+                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {!isOrdCancelled && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => startEditingSavedOrder(ord)}
+                            className="px-2 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 font-extrabold text-xs flex items-center gap-1"
+                          >
+                            <Edit2 className="w-3 h-3" />
+                            <span>Sửa</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCancelSubmittedOrder(ord)}
+                            className="px-2 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-extrabold text-xs flex items-center gap-1"
+                          >
+                            <XCircle className="w-3 h-3" />
+                            <span>Hủy</span>
+                          </button>
+                        </>
+                      )}
+                      {isOrdCancelled && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveOrderFromLocalHistory(ord.id)}
+                          className="px-2 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-rose-300 text-rose-600 font-bold text-xs flex items-center gap-1"
+                          title="Xóa khỏi lịch sử máy"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Xóa</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>
