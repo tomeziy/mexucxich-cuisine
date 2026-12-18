@@ -1,0 +1,285 @@
+import assert from 'node:assert';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DEFAULT_TET_CONFIG, DEFAULT_TET_DELIVERY_DATES, INITIAL_TET_MENU_2027 } from '../src/data/tetMenu2027.ts';
+import {
+  aggregateDailyCustomerSummary,
+  convertTetPreorderToPosOrderPayload,
+  formatTetBillForMessenger,
+  generateTetEditToken,
+  getDeliveryMethodLabel,
+  getFreeShipProgress,
+  isDecimalTetUnit,
+} from '../src/utils/tetOrder.ts';
+import { analyzeCustomerFieldDiffs, resolveTetPreorderCustomer } from '../src/utils/tetCustomerMatcher.ts';
+
+console.log('--- RUNNING ADR-0027 TET 2027 UX, EDIT BILL, K80 IMAGE & CRM RESOLUTION TESTS ---');
+
+const PROJECT_ROOT = path.resolve('.');
+
+// ============================================================================
+// Block 1: Decimal Kg Items, Free-Ship Progress & Pickup Methods
+// ============================================================================
+{
+  const boAukobe = INITIAL_TET_MENU_2027.find(i => i.stt === 56);
+  const luonNgong = INITIAL_TET_MENU_2027.find(i => i.stt === 40);
+  const gaMuoi = INITIAL_TET_MENU_2027.find(i => i.stt === 4);
+
+  assert.ok(boAukobe && isDecimalTetUnit(boAukobe.unit, boAukobe.name), 'STT 56 Bo Aukobe must allow decimal kg');
+  assert.ok(luonNgong && isDecimalTetUnit(luonNgong.unit, luonNgong.name), 'STT 40 Luon ngong must allow decimal kg');
+  assert.ok(gaMuoi && !isDecimalTetUnit(gaMuoi.unit, gaMuoi.name), 'STT 4 Ga ri u muoi must step by integer');
+  assert.strictEqual(Math.round(0.5 * boAukobe.preorderPrice), 192500);
+  assert.strictEqual(Math.round(1.2 * luonNgong.preorderPrice), 204000);
+
+  const p1 = getFreeShipProgress(1800000, 2000000);
+  assert.strictEqual(p1.isFreeShip, false);
+  assert.strictEqual(p1.remaining, 200000);
+  assert.strictEqual(p1.progressPercent, 90);
+
+  const p2 = getFreeShipProgress(2000000, 2000000);
+  assert.strictEqual(p2.isFreeShip, true);
+  assert.strictEqual(p2.remaining, 0);
+  assert.strictEqual(p2.progressPercent, 100);
+
+  assert.strictEqual(getDeliveryMethodLabel('pickup_doi_can'), 'Tự qua lấy tại Đội Cấn');
+  assert.strictEqual(getDeliveryMethodLabel('pickup_long_bien'), 'Tự qua lấy tại Long Biên');
+  assert.strictEqual(getDeliveryMethodLabel('delivery'), 'Giao tận nơi');
+
+  const tok = generateTetEditToken();
+  assert.ok(tok.length >= 16 && /^[a-f0-9]+$/i.test(tok), 'Edit token must be >= 16 hex chars');
+
+  console.log('PASS Block 1: Decimal Kg units, free-ship threshold, pickup labels & edit tokens verified.');
+}
+
+// ============================================================================
+// Block 2: Daily Customer & Order Aggregation by Lunar Date
+// ============================================================================
+{
+  const sampleOrders = [
+    {
+      id: 'TET27-A1',
+      createdAt: '2026-12-18T03:00:00.000Z',
+      customerName: 'Chị Hương',
+      customerPhone: '0912345678',
+      customerAddress: 'Đội Cấn',
+      deliveryMethod: 'pickup_doi_can',
+      deliveryDateLunar: '15 âm',
+      deliveryDateSolar: '22/01/2027',
+      deliveryTimeSlot: 'Thống nhất giờ với shop',
+      items: [{ itemId: 'TET_56', stt: 56, name: 'Lõi vai bò vân tuyết Aukobe', unit: 'Kg', qty: 1.5, unitPrice: 385000, lineTotal: 577500 }],
+      priceTier: 'preorder',
+      subtotal: 577500,
+      depositAmount: 0,
+      depositPaid: false,
+      paymentPreference: 'cod',
+      note: '',
+      status: 'new',
+    },
+    {
+      // Same customer placing a second order on the same day -> 1 unique customer, 2 orders
+      id: 'TET27-A2',
+      createdAt: '2026-12-18T04:00:00.000Z',
+      customerName: 'Hương Nguyễn',
+      customerPhone: '+84 912 345 678',
+      customerAddress: '10 Kim Mã',
+      deliveryMethod: 'delivery',
+      deliveryDateLunar: '15 âm',
+      deliveryDateSolar: '22/01/2027',
+      deliveryTimeSlot: 'Sáng (8h - 11h30)',
+      items: [{ itemId: 'TET_40', stt: 40, name: 'Lườn ngỗng Nga hun khói', unit: 'Kg', qty: 0.5, unitPrice: 170000, lineTotal: 85000 }],
+      priceTier: 'preorder',
+      subtotal: 85000,
+      depositAmount: 0,
+      depositPaid: false,
+      paymentPreference: 'cod',
+      note: '',
+      status: 'confirmed',
+    },
+    {
+      // Cancelled order must be excluded
+      id: 'TET27-A3',
+      createdAt: '2026-12-18T04:30:00.000Z',
+      customerName: 'Khách hủy',
+      customerPhone: '0999888777',
+      customerAddress: '99 Cầu Giấy',
+      deliveryMethod: 'delivery',
+      deliveryDateLunar: '15 âm',
+      deliveryDateSolar: '22/01/2027',
+      deliveryTimeSlot: 'Sáng (8h - 11h30)',
+      items: [{ itemId: 'TET_01', stt: 1, name: 'Bánh chưng', unit: 'Chiếc', qty: 5, unitPrice: 130000, lineTotal: 650000 }],
+      priceTier: 'preorder',
+      subtotal: 650000,
+      depositAmount: 0,
+      depositPaid: false,
+      paymentPreference: 'cod',
+      note: '',
+      status: 'cancelled',
+    },
+  ];
+
+  const summary = aggregateDailyCustomerSummary(sampleOrders, DEFAULT_TET_DELIVERY_DATES);
+  const day15 = summary.find(d => d.lunar === '15 âm');
+  assert.ok(day15, 'Day 15 am summary must exist');
+  assert.strictEqual(day15.orderCount, 2, 'Must count 2 valid orders on 15 am');
+  assert.strictEqual(day15.uniqueCustomerCount, 1, 'Must deduplicate same normalized phone on 15 am');
+  assert.strictEqual(day15.pickupCount, 1);
+  assert.strictEqual(day15.deliveryCount, 1);
+  assert.strictEqual(day15.totalRevenue, 662500);
+  assert.strictEqual(day15.totalItemQty, 2);
+
+  const pickupMsg = formatTetBillForMessenger(sampleOrders[0], DEFAULT_TET_CONFIG);
+  assert.ok(pickupMsg.includes('Tự qua lấy tại Đội Cấn'));
+  assert.ok(pickupMsg.includes('1.5'));
+
+  console.log('PASS Block 2: Daily Lunar customer & order summary verified.');
+}
+
+// ============================================================================
+// Block 3: CRM Customer Resolution & Sentinel Duplicate Prevention (4A)
+// ============================================================================
+{
+  const crmCustomers = [
+    {
+      id: 'KH_001',
+      name: 'Nguyễn Lan Anh',
+      phone: '0912345678',
+      phone2: '0988777666',
+      address: '12 Hàng Bông, Hoàn Kiếm',
+      extraAddresses: ['P1204 Chung cư Times City'],
+      debt: 0,
+      totalSpent: 1500000,
+      orderCount: 3,
+    },
+    {
+      id: 'KH_002',
+      name: 'Khách lẻ tại quầy',
+      phone: '',
+      address: '',
+      debt: 0,
+      totalSpent: 0,
+      orderCount: 0,
+    },
+    {
+      id: 'KH_003',
+      name: 'Trần Minh Tuấn',
+      phone: '0901112223',
+      address: '45 Đội Cấn',
+      debt: 0,
+      totalSpent: 500000,
+      orderCount: 1,
+    },
+  ];
+
+  // Exact match on phone2 with +84 formatting and shortened alias name
+  const matchPhone2 = resolveTetPreorderCustomer(
+    { customerName: 'Lan Anh FB', customerPhone: '+84 988 777 666' },
+    crmCustomers
+  );
+  assert.strictEqual(matchPhone2.matchType, 'exact_phone');
+  assert.strictEqual(matchPhone2.autoMatchedCustomer?.id, 'KH_001');
+
+  // POS conversion must anchor Order.customerName to CRM canonical name so Sentinel never flags differingNames!
+  const samplePickupPreorder = {
+    id: 'TET27-CRM1',
+    createdAt: '2026-12-18T05:00:00.000Z',
+    customerName: 'Lan Anh FB',
+    customerPhone: '0988777666',
+    customerAddress: 'Tự qua lấy tại Đội Cấn',
+    deliveryMethod: 'pickup_doi_can',
+    deliveryDateLunar: '23 âm',
+    deliveryDateSolar: '30/01/2027',
+    deliveryTimeSlot: 'Thống nhất giờ với shop',
+    items: [{ itemId: 'TET_11', stt: 11, name: 'Chim câu quay sơ', unit: 'Con', qty: 2, unitPrice: 160000, lineTotal: 320000 }],
+    priceTier: 'preorder',
+    subtotal: 320000,
+    depositAmount: 0,
+    depositPaid: false,
+    paymentPreference: 'cod',
+    note: '',
+    status: 'new',
+  };
+  const posOrder = convertTetPreorderToPosOrderPayload(
+    samplePickupPreorder,
+    'KH_001',
+    crmCustomers[0]
+  );
+  assert.strictEqual(posOrder.customerId, 'KH_001');
+  assert.strictEqual(posOrder.customerName, 'Nguyễn Lan Anh', 'POS order must use canonical CRM customer name');
+  assert.strictEqual(posOrder.orderType, 'direct', 'Self-pickup preorder maps to direct POS orderType');
+  assert.ok(posOrder.shippingNote.includes('TỰ QUA LẤY TẠI ĐỘI CẤN'));
+  assert.ok(posOrder.shippingNote.includes('Tên đặt Tết: Lan Anh FB'));
+
+  // Tone-clean name collision with new phone must flag possible_name instead of silent mismatch
+  const matchName = resolveTetPreorderCustomer(
+    { customerName: 'Tran Minh Tuan', customerPhone: '0977666555' },
+    crmCustomers
+  );
+  assert.strictEqual(matchName.matchType, 'possible_name');
+  assert.strictEqual(matchName.autoMatchedCustomer, null);
+  assert.strictEqual(matchName.nameMatches[0]?.id, 'KH_003');
+
+  // Diffs must detect new phone, NOT treat pickup string as new home address
+  const diffsPickup = analyzeCustomerFieldDiffs(
+    {
+      customerName: 'Tran Minh Tuan',
+      customerPhone: '0977666555',
+      customerAddress: 'Tự qua lấy tại Long Biên',
+      deliveryMethod: 'pickup_long_bien',
+    },
+    crmCustomers[2]
+  );
+  assert.strictEqual(diffsPickup.hasNewPhone, true);
+  assert.strictEqual(diffsPickup.hasNewAddress, false, 'Pickup hub string must never suggest adding to customer home addresses');
+
+  // Generic name must never match Khách lẻ tại quầy
+  const matchGeneric = resolveTetPreorderCustomer(
+    { customerName: 'Khach le', customerPhone: '0933444555' },
+    crmCustomers
+  );
+  assert.strictEqual(matchGeneric.matchType, 'none');
+
+  console.log('PASS Block 3: CRM Customer Resolution & Sentinel conflict prevention verified.');
+}
+
+// ============================================================================
+// Block 4: Schema Parity & UI Implementation Contracts
+// ============================================================================
+{
+  const rootSql = fs.readFileSync(path.join(PROJECT_ROOT, 'supabase_schema.sql'), 'utf8');
+  const docsSql = fs.readFileSync(path.join(PROJECT_ROOT, 'docs/supabase_schema.sql'), 'utf8');
+  const supaTs = fs.readFileSync(path.join(PROJECT_ROOT, 'src/services/tetSupabase.ts'), 'utf8');
+
+  for (const [label, src] of [
+    ['supabase_schema.sql', rootSql],
+    ['docs/supabase_schema.sql', docsSql],
+    ['src/services/tetSupabase.ts', supaTs],
+  ]) {
+    assert.ok(src.includes('delivery_method'), `${label} must include delivery_method`);
+    assert.ok(src.includes('edit_token'), `${label} must include edit_token`);
+    assert.ok(src.includes('linked_customer_id'), `${label} must include linked_customer_id`);
+    assert.ok(
+      src.includes('update_tet_preorder_by_token'),
+      `${label} must define update_tet_preorder_by_token RPC`
+    );
+  }
+
+  const orderPageSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/pages/TetOrderPage.tsx'), 'utf8');
+  assert.ok(!orderPageSrc.includes('buildTetVietQrUrl'), 'TetOrderPage must remove VietQR payment section');
+  assert.ok(!orderPageSrc.includes('tetPaymentPref'), 'TetOrderPage must remove payment radio inputs');
+  assert.ok(!orderPageSrc.includes('dish.description'), 'TetOrderPage must not render dish descriptions');
+  assert.ok(!orderPageSrc.includes('activeDish.description'), 'TetOrderPage modal must not render dish descriptions');
+  assert.ok(orderPageSrc.includes('pickup_doi_can') && orderPageSrc.includes('pickup_long_bien'), 'Must support Đội Cấn & Long Biên pickup options');
+  assert.ok(orderPageSrc.includes('renderTetBillK80Image'), 'Must support K80 PNG bill image rendering');
+  assert.ok(orderPageSrc.includes('updatePublicTetPreorderByToken'), 'Must support post-submit Edit Bill');
+  assert.ok(orderPageSrc.includes('freeShipProgress'), 'Must display free-ship progress nudge');
+
+  const adminPageSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/pages/TetAdminPage.tsx'), 'utf8');
+  assert.ok(adminPageSrc.includes('CustomerCombobox'), 'TetAdminPage must embed CustomerCombobox');
+  assert.ok(adminPageSrc.includes('aggregateDailyCustomerSummary'), 'TetAdminPage must compute daily customer stats');
+  assert.ok(adminPageSrc.includes('handleQuickDishImageUpload'), 'TetAdminPage must provide 1-tap dish image upload');
+  assert.ok(adminPageSrc.includes('handleAddCategory'), 'TetAdminPage must allow dynamic categories');
+
+  console.log('PASS Block 4: Schema parity & UI contracts verified.');
+}
+
+console.log('ALL ADR-0027 TESTS PASSED.');

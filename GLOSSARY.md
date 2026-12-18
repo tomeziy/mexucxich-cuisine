@@ -43,3 +43,27 @@ _Avoid_: Split quantity, sub-unit, partial piece
 **Delivery Callout Header**:
 An enlarged, high-contrast customer information block (Recipient Name, Phone, Delivery Address, Shipping Note) on the thermal receipt formatted for delivery driver readability while preserving compact itemized rows.
 _Avoid_: Shipper note, driver box, large address banner
+
+**Tết Pre-order**:
+An advance seasonal food order placed by a public customer for scheduled fulfillment between `15 âm` and `27 âm` (Tết Đinh Mùi 2027), excluding shipping charges until confirmed directly via inbox.
+_Avoid_: Cart checkout, Web payment, Deposit order
+
+**Delivery Method**:
+The selected handover option for a Tết Pre-order: Home Delivery (`delivery`), Self-Pickup at Đội Cấn (`pickup_doi_can`), or Self-Pickup at Long Biên (`pickup_long_bien`).
+_Avoid_: Shipping tier, Address type
+
+**Free-Ship Threshold**:
+The minimum Tết Pre-order merchandise subtotal (2,000,000đ by default) at which delivery fee is waived, displayed live as a remaining-amount nudge on the customer bill.
+_Avoid_: Discount limit, Promo cap
+
+**Pre-order Edit Token**:
+A per-order secret credential generated and retained in the submitting customer's browser that authorizes modifying a Tết Pre-order before the store pushes it into POS.
+_Avoid_: Customer password, Session ID, Order pin
+
+**CRM Customer Resolution**:
+The staff-side matching workflow in POS that links an incoming Tết Pre-order to an existing Customer record (or creates a new one cleanly) so phone numbers and names do not trigger false duplicate alerts.
+_Avoid_: Auto-merge, Public customer lookup
+
+**K80 Bill Image**:
+A monochrome 80mm-proportioned PNG bill downloaded by the customer after ordering so the shop can print it straight to a thermal printer upon receipt in chat.
+_Avoid_: Screenshot, Promo flyer, PDF invoice

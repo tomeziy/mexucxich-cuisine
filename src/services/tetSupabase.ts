@@ -1,5 +1,5 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import type { TetMenuItem, TetPreorder, TetStoreConfig } from '../types/tet.ts';
+import type { TetDeliveryMethod, TetMenuItem, TetPreorder, TetPreorderItem, TetStoreConfig } from '../types/tet.ts';
 import { DEFAULT_TET_CONFIG, INITIAL_TET_MENU_2027 } from '../data/tetMenu2027.ts';
 import { generateTetOrderCode } from '../utils/tetOrder.ts';
 import {
@@ -54,8 +54,15 @@ create table if not exists tet_preorders (
   payment_preference text default 'deposit',
   note text default '',
   status text default 'new',
-  linked_pos_order_id text
+  linked_pos_order_id text,
+  delivery_method text default 'delivery',
+  edit_token text,
+  linked_customer_id text
 );
+
+alter table tet_preorders add column if not exists delivery_method text default 'delivery';
+alter table tet_preorders add column if not exists edit_token text;
+alter table tet_preorders add column if not exists linked_customer_id text;
 
 revoke all on public.tet_config from anon;
 revoke all on public.tet_menu_items from anon;
@@ -88,6 +95,9 @@ create policy "Anon insert tet_preorders" on tet_preorders for insert to anon wi
   status = 'new'
   and deposit_paid = false
   and linked_pos_order_id is null
+  and linked_customer_id is null
+  and coalesce(delivery_method, 'delivery') in ('delivery', 'pickup_doi_can', 'pickup_long_bien')
+  and length(coalesce(edit_token, '')) <= 64
   and subtotal >= 0
   and deposit_amount >= 0
   and jsonb_typeof(items) = 'array'
@@ -217,6 +227,165 @@ create trigger trg_enforce_tet_preorder_integrity
 drop policy if exists "Authenticated full access tet_preorders" on tet_preorders;
 create policy "Authenticated full access tet_preorders" on tet_preorders for all to authenticated using (true) with check (true);
 
+create or replace function public.update_tet_preorder_by_token(
+  p_order_id text,
+  p_edit_token text,
+  p_customer_name text,
+  p_customer_phone text,
+  p_customer_address text,
+  p_delivery_method text,
+  p_delivery_date_lunar text,
+  p_delivery_date_solar text,
+  p_delivery_time_slot text,
+  p_items jsonb,
+  p_note text default ''
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_cfg jsonb := '{}'::jsonb;
+  v_order public.tet_preorders%rowtype;
+  v_has_menu boolean := false;
+  v_tier text := 'preorder';
+  v_clean_phone text := '';
+  v_item jsonb;
+  v_rebuilt_items jsonb := '[]'::jsonb;
+  v_menu record;
+  v_variant jsonb;
+  v_qty numeric;
+  v_unit_price numeric;
+  v_line_total numeric;
+  v_subtotal numeric := 0;
+  v_method text := 'delivery';
+begin
+  if length(trim(coalesce(p_order_id, ''))) = 0 or length(coalesce(p_edit_token, '')) < 16 then
+    raise exception 'Mã xác thực chỉnh sửa đơn không hợp lệ.';
+  end if;
+
+  select data into v_cfg from public.tet_config where id = 'tet_2027' limit 1;
+  if coalesce((v_cfg->>'isOpen')::boolean, true) = false then
+    raise exception 'Quán hiện đã tạm khóa chỉnh sửa đơn online. Vui lòng nhắn trực tiếp cho Hằng.';
+  end if;
+
+  select * into v_order from public.tet_preorders where id = p_order_id limit 1;
+  if not found then
+    raise exception 'Không tìm thấy đơn đặt Tết này trên hệ thống.';
+  end if;
+
+  if coalesce(v_order.edit_token, '') = '' or v_order.edit_token <> p_edit_token then
+    raise exception 'Bạn không có quyền chỉnh sửa đơn này hoặc mã bảo mật không khớp.';
+  end if;
+
+  if v_order.linked_pos_order_id is not null or v_order.status not in ('new', 'confirmed') then
+    raise exception 'Đơn đã được quán chốt vào hệ thống bán hàng. Vui lòng nhắn trực tiếp cho Hằng nếu cần thay đổi.';
+  end if;
+
+  if length(trim(coalesce(p_customer_name, ''))) not between 1 and 120 then
+    raise exception 'Tên khách hàng không hợp lệ.';
+  end if;
+
+  v_clean_phone := regexp_replace(coalesce(p_customer_phone, ''), '\D', '', 'g');
+  if length(v_clean_phone) < 8 or length(trim(coalesce(p_customer_phone, ''))) > 30 then
+    raise exception 'Số điện thoại không hợp lệ (cần ít nhất 8 chữ số).';
+  end if;
+
+  v_method := case
+    when p_delivery_method in ('delivery', 'pickup_doi_can', 'pickup_long_bien') then p_delivery_method
+    else 'delivery'
+  end;
+
+  if jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) not between 1 and 50 then
+    raise exception 'Đơn phải có từ 1 đến 50 dòng món.';
+  end if;
+
+  v_tier := case when (v_cfg->>'activePriceTier') = 'tet' then 'tet' else coalesce(v_order.price_tier, 'preorder') end;
+  select exists (select 1 from public.tet_menu_items limit 1) into v_has_menu;
+
+  for v_item in select * from jsonb_array_elements(coalesce(p_items, '[]'::jsonb)) loop
+    v_qty := coalesce((v_item->>'qty')::numeric, 0);
+    if v_qty <= 0 or v_qty > 100 then
+      raise exception 'Số lượng mỗi món phải lớn hơn 0 và tối đa 100.';
+    end if;
+
+    if v_has_menu then
+      select id, stt, name, preorder_price, tet_price, variants, is_active, is_sold_out
+      into v_menu
+      from public.tet_menu_items
+      where id = v_item->>'itemId'
+      limit 1;
+
+      if not found or not v_menu.is_active or v_menu.is_sold_out then
+        raise exception 'Món "%" hiện không còn bán hoặc đã hết hàng.', coalesce(v_item->>'name', v_item->>'itemId');
+      end if;
+
+      v_unit_price := case when v_tier = 'tet' then v_menu.tet_price else v_menu.preorder_price end;
+      if coalesce(v_item->>'variantId', '') <> '' and jsonb_typeof(v_menu.variants) = 'array' then
+        select v into v_variant
+        from jsonb_array_elements(v_menu.variants) as v
+        where v->>'id' = v_item->>'variantId'
+        limit 1;
+        if found then
+          v_unit_price := case
+            when v_tier = 'tet' then coalesce((v_variant->>'tetPrice')::numeric, v_unit_price)
+            else coalesce((v_variant->>'preorderPrice')::numeric, v_unit_price)
+          end;
+        end if;
+      end if;
+
+      v_line_total := round(v_unit_price * v_qty);
+      v_subtotal := v_subtotal + v_line_total;
+      v_rebuilt_items := v_rebuilt_items || jsonb_build_array(
+        v_item || jsonb_build_object(
+          'stt', v_menu.stt,
+          'name', v_menu.name,
+          'unitPrice', v_unit_price,
+          'lineTotal', v_line_total
+        )
+      );
+    else
+      v_unit_price := greatest(0, coalesce((v_item->>'unitPrice')::numeric, 0));
+      v_line_total := round(v_unit_price * v_qty);
+      v_subtotal := v_subtotal + v_line_total;
+      v_rebuilt_items := v_rebuilt_items || jsonb_build_array(
+        v_item || jsonb_build_object(
+          'unitPrice', v_unit_price,
+          'lineTotal', v_line_total
+        )
+      );
+    end if;
+  end loop;
+
+  update public.tet_preorders
+  set customer_name = left(trim(p_customer_name), 120),
+      customer_phone = left(trim(p_customer_phone), 30),
+      customer_address = left(coalesce(p_customer_address, ''), 300),
+      delivery_method = v_method,
+      delivery_date_lunar = coalesce(p_delivery_date_lunar, ''),
+      delivery_date_solar = coalesce(p_delivery_date_solar, ''),
+      delivery_time_slot = coalesce(p_delivery_time_slot, ''),
+      items = v_rebuilt_items,
+      price_tier = v_tier,
+      subtotal = v_subtotal,
+      note = left(coalesce(p_note, ''), 500),
+      updated_at = now()
+  where id = v_order.id;
+
+  return jsonb_build_object(
+    'id', v_order.id,
+    'subtotal', v_subtotal,
+    'items', v_rebuilt_items,
+    'updatedAt', now()
+  );
+end;
+$$;
+
+grant execute on function public.update_tet_preorder_by_token(
+  text, text, text, text, text, text, text, text, text, jsonb, text
+) to anon, authenticated;
+
 do $$
 begin
   begin alter publication supabase_realtime add table public.tet_config; exception when duplicate_object then null; end;
@@ -306,7 +475,36 @@ export function transformTetMenuItemToDb(item: TetMenuItem) {
   };
 }
 
+function isMissingColumnError(error: any): boolean {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    msg.includes('delivery_method') ||
+    msg.includes('edit_token') ||
+    msg.includes('linked_customer_id')
+  );
+}
+
+function isMissingFunctionError(error: any): boolean {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    code === '42883' ||
+    code === 'PGRST202' ||
+    msg.includes('could not find the function')
+  );
+}
+
 export function transformTetPreorderFromDb(row: any): TetPreorder {
+  const deliveryMethod: TetDeliveryMethod =
+    row.delivery_method === 'pickup_doi_can' || row.delivery_method === 'pickup_long_bien'
+      ? row.delivery_method
+      : 'delivery';
+
   return {
     id: row.id,
     createdAt: row.created_at || new Date().toISOString(),
@@ -317,15 +515,18 @@ export function transformTetPreorderFromDb(row: any): TetPreorder {
     deliveryDateLunar: row.delivery_date_lunar || '',
     deliveryDateSolar: row.delivery_date_solar || '',
     deliveryTimeSlot: row.delivery_time_slot || '',
+    deliveryMethod,
+    editToken: row.edit_token || undefined,
+    linkedCustomerId: row.linked_customer_id || undefined,
     items: Array.isArray(row.items) ? row.items : [],
     priceTier: row.price_tier === 'tet' ? 'tet' : 'preorder',
     subtotal: Number(row.subtotal) || 0,
     depositAmount: Number(row.deposit_amount) || 0,
     depositPaid: Boolean(row.deposit_paid),
     paymentPreference:
-      row.payment_preference === 'full' || row.payment_preference === 'cod'
+      row.payment_preference === 'full' || row.payment_preference === 'deposit'
         ? row.payment_preference
-        : 'deposit',
+        : 'cod',
     note: row.note || '',
     status: row.status || 'new',
     linkedPosOrderId: row.linked_pos_order_id || undefined,
@@ -343,12 +544,15 @@ export function transformTetPreorderToDb(order: TetPreorder, isPublicInsert = fa
     delivery_date_lunar: order.deliveryDateLunar,
     delivery_date_solar: order.deliveryDateSolar || '',
     delivery_time_slot: order.deliveryTimeSlot || '',
+    delivery_method: order.deliveryMethod || 'delivery',
+    edit_token: order.editToken || null,
+    linked_customer_id: isPublicInsert ? null : order.linkedCustomerId || null,
     items: order.items || [],
     price_tier: order.priceTier || 'preorder',
     subtotal: Number(order.subtotal) || 0,
-    deposit_amount: Number(order.depositAmount) || 0,
+    deposit_amount: isPublicInsert ? 0 : Number(order.depositAmount) || 0,
     deposit_paid: isPublicInsert ? false : Boolean(order.depositPaid),
-    payment_preference: order.paymentPreference || 'deposit',
+    payment_preference: order.paymentPreference || 'cod',
     note: order.note || '',
     status: isPublicInsert ? 'new' : order.status || 'new',
     linked_pos_order_id: isPublicInsert ? null : order.linkedPosOrderId || null,
@@ -404,15 +608,28 @@ export async function submitPublicTetPreorder(order: TetPreorder): Promise<{
   try {
     const client = getPublicTetSupabaseClient();
     let activeOrder = order;
+    let omitNewColumns = false;
 
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const row = transformTetPreorderToDb(activeOrder, true);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const fullRow = transformTetPreorderToDb(activeOrder, true);
+      const row = omitNewColumns
+        ? (() => {
+            const { delivery_method: _dm, edit_token: _et, linked_customer_id: _lc, ...legacy } = fullRow;
+            return legacy;
+          })()
+        : fullRow;
+
       const { error } = await client.from('tet_preorders').insert([row]);
       if (!error) {
         return { success: true, savedToCloud: true, orderId: activeOrder.id };
       }
+      // Graceful fallback if SQL migration columns are not added yet on live Supabase
+      if (isMissingColumnError(error) && !omitNewColumns) {
+        omitNewColumns = true;
+        continue;
+      }
       // Retry once with a fresh code if PK collision (23505) occurs
-      if (String(error.code) === '23505' && attempt === 0) {
+      if (String(error.code) === '23505' && attempt < 2) {
         activeOrder = { ...activeOrder, id: generateTetOrderCode() };
         continue;
       }
@@ -436,6 +653,56 @@ export async function submitPublicTetPreorder(order: TetPreorder): Promise<{
       success: false,
       savedToCloud: false,
       orderId: order.id,
+      error: e?.message || 'Network error',
+    };
+  }
+}
+
+export async function updatePublicTetPreorderByToken(
+  order: TetPreorder,
+  editToken: string
+): Promise<{
+  success: boolean;
+  updatedSubtotal?: number;
+  updatedItems?: TetPreorderItem[];
+  locked?: boolean;
+  rpcMissing?: boolean;
+  error?: string;
+}> {
+  try {
+    const client = getPublicTetSupabaseClient();
+    const { data, error } = await client.rpc('update_tet_preorder_by_token', {
+      p_order_id: order.id,
+      p_edit_token: editToken,
+      p_customer_name: order.customerName,
+      p_customer_phone: order.customerPhone,
+      p_customer_address: order.customerAddress || '',
+      p_delivery_method: order.deliveryMethod || 'delivery',
+      p_delivery_date_lunar: order.deliveryDateLunar,
+      p_delivery_date_solar: order.deliveryDateSolar || '',
+      p_delivery_time_slot: order.deliveryTimeSlot || '',
+      p_items: order.items || [],
+      p_note: order.note || '',
+    });
+
+    if (error) {
+      const msg = String(error.message || '');
+      return {
+        success: false,
+        locked: msg.toLowerCase().includes('chốt') || msg.toLowerCase().includes('khóa'),
+        rpcMissing: isMissingFunctionError(error),
+        error: msg || 'Không cập nhật được đơn trên Cloud',
+      };
+    }
+
+    return {
+      success: true,
+      updatedSubtotal: typeof data?.subtotal === 'number' ? data.subtotal : order.subtotal,
+      updatedItems: Array.isArray(data?.items) ? data.items : order.items,
+    };
+  } catch (e: any) {
+    return {
+      success: false,
       error: e?.message || 'Network error',
     };
   }
@@ -609,12 +876,25 @@ export async function updateTetPreorderInCloud(
   if (patch.depositPaid !== undefined) dbPatch.deposit_paid = patch.depositPaid;
   if (patch.depositAmount !== undefined) dbPatch.deposit_amount = patch.depositAmount;
   if (patch.linkedPosOrderId !== undefined) dbPatch.linked_pos_order_id = patch.linkedPosOrderId;
-  if (patch.note !== undefined) dbPatch.note = patch.note;
+  if (patch.linkedCustomerId !== undefined) dbPatch.linked_customer_id = patch.linkedCustomerId;
+  if (patch.customerName !== undefined) dbPatch.customer_name = patch.customerName;
+  if (patch.customerPhone !== undefined) dbPatch.customer_phone = patch.customerPhone;
+  if (patch.customerAddress !== undefined) dbPatch.customer_address = patch.customerAddress;
+  if (patch.deliveryMethod !== undefined) dbPatch.delivery_method = patch.deliveryMethod;
   if (patch.deliveryDateLunar !== undefined) dbPatch.delivery_date_lunar = patch.deliveryDateLunar;
   if (patch.deliveryDateSolar !== undefined) dbPatch.delivery_date_solar = patch.deliveryDateSolar;
   if (patch.deliveryTimeSlot !== undefined) dbPatch.delivery_time_slot = patch.deliveryTimeSlot;
+  if (patch.items !== undefined) dbPatch.items = patch.items;
+  if (patch.subtotal !== undefined) dbPatch.subtotal = patch.subtotal;
+  if (patch.note !== undefined) dbPatch.note = patch.note;
 
   const { error } = await client.from('tet_preorders').update(dbPatch).eq('id', id);
+  if (error && isMissingColumnError(error)) {
+    const { delivery_method: _dm, linked_customer_id: _lc, ...legacyPatch } = dbPatch;
+    const retry = await client.from('tet_preorders').update(legacyPatch).eq('id', id);
+    if (retry.error) return { success: false, error: retry.error.message };
+    return { success: true };
+  }
   if (error) return { success: false, error: error.message };
   return { success: true };
 }

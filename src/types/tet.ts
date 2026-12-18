@@ -1,5 +1,7 @@
 export type TetPriceTier = 'preorder' | 'tet';
 
+export type TetDeliveryMethod = 'delivery' | 'pickup_doi_can' | 'pickup_long_bien';
+
 export interface TetMenuVariant {
   id: string;
   label: string;
@@ -48,6 +50,9 @@ export interface TetStoreConfig {
   bankNote: string;
   deliveryDates: TetDeliveryDateOption[];
   timeSlots: string[];
+  categories?: string[];
+  freeShipThreshold?: number;
+  shipPolicyNote?: string;
   updatedAt?: string;
 }
 
@@ -81,6 +86,9 @@ export interface TetPreorder {
   deliveryDateLunar: string;
   deliveryDateSolar: string;
   deliveryTimeSlot: string;
+  deliveryMethod?: TetDeliveryMethod;
+  editToken?: string;
+  linkedCustomerId?: string;
   items: TetPreorderItem[];
   priceTier: TetPriceTier;
   subtotal: number;

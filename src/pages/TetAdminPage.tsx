@@ -12,7 +12,6 @@ import {
   Search,
   Printer,
   CheckCircle2,
-  Banknote,
   XCircle,
   Plus,
   Edit2,
@@ -24,13 +23,22 @@ import {
   Save,
   Eye,
   EyeOff,
+  Camera,
+  UserCheck,
+  UserPlus,
+  AlertTriangle,
+  ArrowUp,
+  ArrowDown,
+  Users,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
-import type { Order } from '../types';
+import type { Customer, Order } from '../types';
 import type {
+  TetDeliveryMethod,
   TetMenuItem,
   TetMenuVariant,
   TetPreorder,
+  TetPreorderItem,
   TetPreorderStatus,
   TetStoreConfig,
 } from '../types/tet';
@@ -49,16 +57,35 @@ import {
   upsertTetMenuItemToCloud,
 } from '../services/tetSupabase';
 import {
+  aggregateDailyCustomerSummary,
   aggregateKitchenSummaryByDate,
   convertTetPreorderToPosOrderPayload,
   copyTextReliable,
+  getDeliveryMethodLabel,
+  getEffectiveTetItemPrice,
+  isDecimalTetUnit,
+  isPickupDeliveryMethod,
 } from '../utils/tetOrder';
-import { formatVND } from '../utils/format';
+import {
+  analyzeCustomerFieldDiffs,
+  resolveTetPreorderCustomer,
+} from '../utils/tetCustomerMatcher';
+import { downloadTetBillImage, renderTetBillK80Image } from '../utils/tetBillImage';
+import { formatDisplayQty, formatVND, parseQuantity } from '../utils/format';
 import { removeVietnameseTones } from '../utils/vietnamese';
-import { isPhoneMatching, normalizeVietnamesePhone } from '../utils/excel';
+import { normalizeVietnamesePhone } from '../utils/excel';
+import { CustomerCombobox } from '../components/pos/CustomerCombobox';
 import { ReceiptModal } from '../components/pos/ReceiptModal';
 
 type AdminTab = 'orders' | 'kitchen' | 'menu';
+
+interface CustomerLinkDraft {
+  mode: 'existing' | 'new';
+  customerId?: string;
+  showPicker?: boolean;
+  addPhone2: boolean;
+  addAddr2: boolean;
+}
 
 const STATUS_META: Record<
   TetPreorderStatus,
@@ -72,7 +99,15 @@ const STATUS_META: Record<
 };
 
 export const TetAdminPage: React.FC = () => {
-  const { customers, addCustomer, createOrder, receiptSettings, currentUser } = useStore();
+  const {
+    customers,
+    addCustomer,
+    addCustomerSecondaryPhone,
+    addCustomerExtraAddress,
+    createOrder,
+    receiptSettings,
+    currentUser,
+  } = useStore();
   const isAdmin = currentUser?.role === 'admin';
 
   const [activeTab, setActiveTab] = useState<AdminTab>('orders');
@@ -86,20 +121,27 @@ export const TetAdminPage: React.FC = () => {
   const [toastMsg, setToastMsg] = useState<string>('');
   const [copiedId, setCopiedId] = useState<string>('');
 
-  // Orders filter
+  // Orders filter, customer resolution drafts & owner edit modal
   const [orderSearch, setOrderSearch] = useState<string>('');
   const [orderDateFilter, setOrderDateFilter] = useState<string>('ALL');
   const [orderStatusFilter, setOrderStatusFilter] = useState<string>('ALL');
+  const [customerLinkDrafts, setCustomerLinkDrafts] = useState<Record<string, CustomerLinkDraft>>({});
+  const [editingPreorder, setEditingPreorder] = useState<TetPreorder | null>(null);
+  const [addDishSelectKey, setAddDishSelectKey] = useState<string>('');
 
   // Kitchen summary filter
   const [kitchenDateFilter, setKitchenDateFilter] = useState<string>('ALL');
 
-  // Menu filter & modal
+  // Menu filter, dynamic categories & modal
   const [menuSearch, setMenuSearch] = useState<string>('');
   const [menuCatFilter, setMenuCatFilter] = useState<string>('ALL');
   const [editingDish, setEditingDish] = useState<TetMenuItem | null>(null);
   const [isUploadingImage, setIsUploadingImage] = useState<boolean>(false);
+  const [uploadingDishId, setUploadingDishId] = useState<string>('');
   const [isUploadingLogo, setIsUploadingLogo] = useState<boolean>(false);
+  const [newCategoryName, setNewCategoryName] = useState<string>('');
+  const [renamingCategoryIdx, setRenamingCategoryIdx] = useState<number | null>(null);
+  const [renamingCategoryValue, setRenamingCategoryValue] = useState<string>('');
 
   // POS Receipt preview after 1-click push
   const [receiptOrder, setReceiptOrder] = useState<Order | null>(null);
@@ -169,15 +211,88 @@ export const TetAdminPage: React.FC = () => {
   // =========================================================================
   const orderStats = useMemo(() => {
     const active = preorders.filter(o => o.status !== 'cancelled');
+    const uniquePhones = new Set(
+      active.map(o => {
+        const digits = normalizeVietnamesePhone(o.customerPhone || '').replace(/\D/g, '');
+        return digits.length >= 8 ? digits : o.customerName.trim().toLowerCase();
+      })
+    );
     return {
       totalCount: active.length,
+      uniqueCustomerCount: uniquePhones.size,
       newCount: preorders.filter(o => o.status === 'new').length,
       totalRevenue: active.reduce((s, o) => s + (o.subtotal || 0), 0),
-      totalDeposited: active
-        .filter(o => o.depositPaid)
-        .reduce((s, o) => s + (o.depositAmount || 0), 0),
     };
   }, [preorders]);
+
+  const dailyCustomerStats = useMemo(
+    () => aggregateDailyCustomerSummary(preorders, config.deliveryDates),
+    [preorders, config.deliveryDates]
+  );
+
+  const effectiveCategories = useMemo(() => {
+    const base =
+      Array.isArray(config.categories) && config.categories.length > 0
+        ? config.categories
+        : [...TET_CATEGORIES];
+    const extras = new Set(menuItems.map(m => m.category).filter(Boolean));
+    const list = [...base];
+    for (const ex of extras) {
+      if (!list.includes(ex)) list.push(ex);
+    }
+    return list;
+  }, [config.categories, menuItems]);
+
+  const needsDescriptionOrPriceCleanup = useMemo(
+    () =>
+      menuItems.some(
+        m =>
+          Boolean(m.description && m.description.trim()) ||
+          (m.stt === 11 && (m.preorderPrice !== 160000 || m.tetPrice !== 170000))
+      ),
+    [menuItems]
+  );
+
+  const resolveOrderLinkDraft = (ord: TetPreorder) => {
+    const match = resolveTetPreorderCustomer(ord, customers);
+    const override = customerLinkDrafts[ord.id];
+    let mode: 'existing' | 'new' = override?.mode ?? (match.autoMatchedCustomer ? 'existing' : 'new');
+    let selectedCustomer: Customer | null = null;
+    if (mode === 'existing') {
+      const targetId = override?.customerId || match.autoMatchedCustomer?.id;
+      selectedCustomer = (targetId ? customers.find(c => c.id === targetId) : null) || null;
+      if (!selectedCustomer) mode = 'new';
+    }
+    const diffs = analyzeCustomerFieldDiffs(ord, selectedCustomer);
+    const addPhone2 = override?.addPhone2 ?? diffs.hasNewPhone;
+    const addAddr2 = override?.addAddr2 ?? diffs.hasNewAddress;
+    return {
+      match,
+      mode,
+      selectedCustomer,
+      showPicker: Boolean(override?.showPicker),
+      diffs,
+      addPhone2,
+      addAddr2,
+    };
+  };
+
+  const setOrderDraft = (orderId: string, updater: (prev: CustomerLinkDraft) => CustomerLinkDraft) => {
+    setCustomerLinkDrafts(prev => {
+      const ord = preorders.find(o => o.id === orderId);
+      const current = prev[orderId] || (() => {
+        if (!ord) return { mode: 'new' as const, addPhone2: false, addAddr2: false };
+        const m = resolveTetPreorderCustomer(ord, customers);
+        return {
+          mode: m.autoMatchedCustomer ? ('existing' as const) : ('new' as const),
+          customerId: m.autoMatchedCustomer?.id,
+          addPhone2: false,
+          addAddr2: false,
+        };
+      })();
+      return { ...prev, [orderId]: updater(current) };
+    });
+  };
 
   const filteredOrders = useMemo(() => {
     const q = removeVietnameseTones(orderSearch.trim().toLowerCase());
@@ -223,34 +338,62 @@ export const TetAdminPage: React.FC = () => {
       return;
     }
 
+    const linkState = resolveOrderLinkDraft(preorder);
     const normPhone = normalizeVietnamesePhone(preorder.customerPhone || '');
-    let matchedCustomer = customers.find(
-      c =>
-        (c.phone && normPhone && isPhoneMatching(c.phone, normPhone)) ||
-        (c.phone2 && normPhone && isPhoneMatching(c.phone2, normPhone))
-    );
+    let targetCustomer = linkState.selectedCustomer;
 
-    if (!matchedCustomer) {
-      matchedCustomer = addCustomer({
+    if (!targetCustomer) {
+      // If possible name duplicates exist and owner hasn't switched to existing, gently confirm to prevent Sentinel warning
+      if (linkState.match.matchType === 'possible_name' && linkState.match.nameMatches.length > 0) {
+        const suggested = linkState.match.nameMatches[0];
+        const useExisting = window.confirm(
+          `Hệ thống thấy khách "${suggested.name}" (${suggested.phone || 'chưa có SĐT'}) trùng tên với "${preorder.customerName}".\n\n- Bấm OK để GẮN vào khách "${suggested.name}" (tránh tạo khách trùng).\n- Bấm Cancel để tạo khách mới hoàn toàn.`
+        );
+        if (useExisting) {
+          targetCustomer = suggested;
+        }
+      }
+    }
+
+    if (targetCustomer) {
+      if (linkState.addPhone2 && linkState.diffs.hasNewPhone && preorder.customerPhone) {
+        addCustomerSecondaryPhone(targetCustomer.id, preorder.customerPhone);
+      }
+      if (linkState.addAddr2 && linkState.diffs.hasNewAddress && preorder.customerAddress) {
+        addCustomerExtraAddress(targetCustomer.id, preorder.customerAddress);
+      }
+    } else {
+      const isPickup = isPickupDeliveryMethod(preorder.deliveryMethod);
+      targetCustomer = addCustomer({
         name: preorder.customerName || 'Khách đặt Tết',
         phone: normPhone || preorder.customerPhone || '',
-        address: preorder.customerAddress || '',
+        address: isPickup ? '' : preorder.customerAddress || '',
       });
     }
 
-    const posPayload = convertTetPreorderToPosOrderPayload(preorder, matchedCustomer.id);
+    const posPayload = convertTetPreorderToPosOrderPayload(
+      preorder,
+      targetCustomer.id,
+      targetCustomer
+    );
     const createdPosOrder = createOrder(posPayload);
 
     setPreorders(prev =>
       prev.map(o =>
         o.id === preorder.id
-          ? { ...o, status: 'pushed_to_pos', linkedPosOrderId: createdPosOrder.id }
+          ? {
+              ...o,
+              status: 'pushed_to_pos',
+              linkedPosOrderId: createdPosOrder.id,
+              linkedCustomerId: targetCustomer!.id,
+            }
           : o
       )
     );
     const updRes = await updateTetPreorderInCloud(preorder.id, {
       status: 'pushed_to_pos',
       linkedPosOrderId: createdPosOrder.id,
+      linkedCustomerId: targetCustomer.id,
     });
 
     setReceiptOrder(createdPosOrder);
@@ -259,8 +402,94 @@ export const TetAdminPage: React.FC = () => {
         `Đã đẩy đơn POS #${createdPosOrder.id} nhưng chưa đồng bộ trạng thái Tết lên Cloud: ${updRes.error}`
       );
     } else {
-      showToast(`Đã đẩy đơn Tết #${preorder.id} sang POS (#${createdPosOrder.id})!`);
+      showToast(
+        `Đã gắn khách "${targetCustomer.name}" & đẩy đơn Tết #${preorder.id} sang POS (#${createdPosOrder.id})!`
+      );
     }
+  };
+
+  const handleSaveEditedPreorder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPreorder) return;
+    if (!editingPreorder.customerName.trim() || !editingPreorder.customerPhone.trim()) {
+      alert('Vui lòng nhập đầy đủ Tên khách và SĐT.');
+      return;
+    }
+    if (!editingPreorder.items || editingPreorder.items.length === 0) {
+      alert('Đơn phải có ít nhất 1 món.');
+      return;
+    }
+
+    const method: TetDeliveryMethod = editingPreorder.deliveryMethod || 'delivery';
+    const isPickup = isPickupDeliveryMethod(method);
+    const chosenDate =
+      config.deliveryDates.find(d => d.lunar === editingPreorder.deliveryDateLunar) ||
+      config.deliveryDates[0];
+
+    const cleanItems: TetPreorderItem[] = editingPreorder.items
+      .filter(it => (Number(it.qty) || 0) > 0)
+      .map(it => {
+        const cleanQty = Math.round((Number(it.qty) || 0) * 1000) / 1000;
+        const unitPrice = Math.max(0, Math.round(Number(it.unitPrice) || 0));
+        return {
+          ...it,
+          qty: cleanQty,
+          unitPrice,
+          lineTotal: Math.round(cleanQty * unitPrice),
+        };
+      });
+
+    if (cleanItems.length === 0) {
+      alert('Đơn phải có ít nhất 1 món với số lượng > 0.');
+      return;
+    }
+
+    const newSubtotal = cleanItems.reduce((s, it) => s + it.lineTotal, 0);
+    const patch: Partial<TetPreorder> = {
+      customerName: editingPreorder.customerName.trim(),
+      customerPhone: editingPreorder.customerPhone.trim(),
+      deliveryMethod: method,
+      customerAddress: isPickup
+        ? getDeliveryMethodLabel(method)
+        : editingPreorder.customerAddress.trim(),
+      deliveryDateLunar: editingPreorder.deliveryDateLunar,
+      deliveryDateSolar: chosenDate?.solar || editingPreorder.deliveryDateSolar,
+      deliveryTimeSlot: isPickup
+        ? 'Thống nhất giờ với shop'
+        : editingPreorder.deliveryTimeSlot,
+      items: cleanItems,
+      subtotal: newSubtotal,
+      note: editingPreorder.note.trim(),
+    };
+
+    setIsSaving(true);
+    const res = await updateTetPreorderInCloud(editingPreorder.id, patch);
+    setIsSaving(false);
+
+    if (!res.success) {
+      showToast(`Chưa lưu được chỉnh sửa đơn #${editingPreorder.id}: ${res.error}`);
+      return;
+    }
+
+    setPreorders(prev =>
+      prev.map(o =>
+        o.id === editingPreorder.id
+          ? { ...o, ...patch, updatedAt: new Date().toISOString() }
+          : o
+      )
+    );
+    setEditingPreorder(null);
+    showToast(`Đã cập nhật Bill Tết #${editingPreorder.id}!`);
+  };
+
+  const handleDownloadOrderBillPng = async (ord: TetPreorder) => {
+    const res = await renderTetBillK80Image(ord, config);
+    if (!res.dataUrl) {
+      showToast('Không tạo được ảnh Bill K80.');
+      return;
+    }
+    downloadTetBillImage(res.dataUrl, res.filename);
+    showToast(`Đã tải ảnh Bill #${ord.id} (${res.filename})`);
   };
 
   const handleDeleteOrder = async (order: TetPreorder) => {
@@ -284,16 +513,18 @@ export const TetAdminPage: React.FC = () => {
       'Ngày Đặt': new Date(o.createdAt).toLocaleString('vi-VN'),
       'Khách Hàng': o.customerName,
       'SĐT': o.customerPhone,
+      'Hình Thức Nhận': getDeliveryMethodLabel(o.deliveryMethod),
       'Địa Chỉ': o.customerAddress,
       'Ngày Giao (Âm)': o.deliveryDateLunar,
       'Ngày Giao (Dương)': o.deliveryDateSolar,
       'Khung Giờ': o.deliveryTimeSlot,
       'Danh Sách Món': o.items
-        .map(it => `${it.name}${it.variantLabel ? ` (${it.variantLabel})` : ''} x${it.qty}`)
+        .map(
+          it =>
+            `${it.name}${it.variantLabel ? ` (${it.variantLabel})` : ''} x${formatDisplayQty(it.qty)}`
+        )
         .join('; '),
-      'Tổng Tiền': o.subtotal,
-      'Tiền Cọc': o.depositAmount,
-      'Đã Cọc': o.depositPaid ? 'Có' : 'Chưa',
+      'Tổng Tiền Hàng': o.subtotal,
       'Trạng Thái': STATUS_META[o.status]?.label || o.status,
       'Mã POS Liên Kết': o.linkedPosOrderId || '',
       'Ghi Chú': o.note || '',
@@ -313,19 +544,30 @@ export const TetAdminPage: React.FC = () => {
   );
 
   const handleExportKitchenExcel = () => {
-    const rows = kitchenRows.map(r => ({
+    const itemRows = kitchenRows.map(r => ({
       STT: r.stt,
       'Tên Món': r.variantLabel ? `${r.name} (${r.variantLabel})` : r.name,
       'Quy Cách': r.unit,
       'Tổng Số Lượng': r.totalQty,
       'Số Đơn Đặt': r.orderCount,
       'Chi Tiết Theo Ngày Âm': Object.entries(r.byDate)
-        .map(([d, q]) => `${d}: ${q}`)
+        .map(([d, q]) => `${d}: ${formatDisplayQty(q)}`)
         .join(' | '),
     }));
-    const ws = XLSX.utils.json_to_sheet(rows);
+    const dailyRows = dailyCustomerStats.map(d => ({
+      'Ngày Âm': d.lunar,
+      'Ngày Dương': d.solar,
+      Thứ: d.weekday,
+      'Số Khách Đặt': d.uniqueCustomerCount,
+      'Tổng Số Đơn': d.orderCount,
+      'Giao Tận Nơi': d.deliveryCount,
+      'Tự Qua Lấy': d.pickupCount,
+      'Tổng SL Món': d.totalItemQty,
+      'Doanh Thu Dự Kiến': d.totalRevenue,
+    }));
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'LichBepTet');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(dailyRows), 'ThongKeTheoNgay');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(itemRows), 'LichBepTet');
     XLSX.writeFile(
       wb,
       `TongHopBepTet_${kitchenDateFilter === 'ALL' ? 'TatCa' : kitchenDateFilter}.xlsx`
@@ -351,10 +593,19 @@ export const TetAdminPage: React.FC = () => {
     const seedIdSet = new Set(INITIAL_TET_MENU_2027.map(s => s.id));
     const mergedSeed = INITIAL_TET_MENU_2027.map(seed => {
       const existing = menuItems.find(m => m.id === seed.id);
-      return existing ? { ...seed, ...existing } : seed;
+      if (!existing) return seed;
+      // Preserve existing uploaded photos/custom edits, while ensuring clean descriptions & #11 updated price
+      return {
+        ...seed,
+        ...existing,
+        description: '',
+        preorderPrice: seed.stt === 11 && existing.preorderPrice === 150000 ? 160000 : existing.preorderPrice,
+        tetPrice: seed.stt === 11 && existing.tetPrice === 160000 ? 170000 : existing.tetPrice,
+      };
     });
-    // Preserve custom staff-added dishes alongside the 79 PDF seed items
-    const customDishes = menuItems.filter(m => !seedIdSet.has(m.id));
+    const customDishes = menuItems
+      .filter(m => !seedIdSet.has(m.id))
+      .map(m => ({ ...m, description: '' }));
     const mergedItems = [...mergedSeed, ...customDishes];
     const res = await seedTetMenuToCloud(mergedItems, config);
     setIsSaving(false);
@@ -364,7 +615,115 @@ export const TetAdminPage: React.FC = () => {
     }
     setMenuItems(mergedItems);
     setCloudItemCount(res.count);
-    showToast(`Đã đồng bộ đủ ${res.count} món Tết 2027 lên Cloud!`);
+    showToast(`Đã đồng bộ đủ ${res.count} món Tết 2027 sạch mô tả lên Cloud!`);
+  };
+
+  const handleQuickDishImageUpload = async (
+    dish: TetMenuItem,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploadingDishId(dish.id);
+    try {
+      const res = await uploadTetDishImage(file, dish.id);
+      if (!res.success || !res.url) {
+        showToast(res.error || 'Không tải được ảnh lên Supabase Storage');
+        return;
+      }
+      const updated: TetMenuItem = {
+        ...dish,
+        imageUrl: res.url,
+        updatedAt: new Date().toISOString(),
+      };
+      setMenuItems(prev => prev.map(m => (m.id === dish.id ? updated : m)));
+      const saveRes = await upsertTetMenuItemToCloud(updated);
+      if (!saveRes.success) {
+        showToast(`Đã upload ảnh nhưng chưa lưu được vào Cloud: ${saveRes.error}`);
+      } else {
+        showToast(`Đã cập nhật ảnh mới cho #${dish.stt} ${dish.name}!`);
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Lỗi tải ảnh món');
+    } finally {
+      setUploadingDishId('');
+    }
+  };
+
+  const handleAddCategory = async () => {
+    const clean = newCategoryName.trim();
+    if (!clean) return;
+    if (effectiveCategories.some(c => c.toLowerCase() === clean.toLowerCase())) {
+      showToast(`Danh mục "${clean}" đã tồn tại!`);
+      return;
+    }
+    const nextCats = [...effectiveCategories, clean];
+    setNewCategoryName('');
+    await handleSaveConfig({ ...config, categories: nextCats }, true);
+    showToast(`Đã thêm danh mục "${clean}"!`);
+  };
+
+  const handleRenameCategory = async (idx: number) => {
+    const oldName = effectiveCategories[idx];
+    const nextName = renamingCategoryValue.trim();
+    setRenamingCategoryIdx(null);
+    if (!oldName || !nextName || oldName === nextName) return;
+    if (effectiveCategories.some((c, i) => i !== idx && c.toLowerCase() === nextName.toLowerCase())) {
+      showToast(`Danh mục "${nextName}" đã tồn tại!`);
+      return;
+    }
+    const nextCats = effectiveCategories.map((c, i) => (i === idx ? nextName : c));
+    const affectedDishes = menuItems
+      .filter(m => m.category === oldName)
+      .map(m => ({ ...m, category: nextName, updatedAt: new Date().toISOString() }));
+    setMenuItems(prev => prev.map(m => (m.category === oldName ? { ...m, category: nextName } : m)));
+    if (affectedDishes.length > 0 && cloudItemCount > 0) {
+      await Promise.all(affectedDishes.map(d => upsertTetMenuItemToCloud(d)));
+    }
+    await handleSaveConfig({ ...config, categories: nextCats }, true);
+    showToast(`Đã đổi tên danh mục "${oldName}" -> "${nextName}"!`);
+  };
+
+  const handleMoveCategory = async (idx: number, dir: -1 | 1) => {
+    const target = idx + dir;
+    if (target < 0 || target >= effectiveCategories.length) return;
+    const nextCats = [...effectiveCategories];
+    [nextCats[idx], nextCats[target]] = [nextCats[target], nextCats[idx]];
+    await handleSaveConfig({ ...config, categories: nextCats }, true);
+  };
+
+  const handleDeleteCategory = async (idx: number) => {
+    if (effectiveCategories.length <= 1) {
+      showToast('Phải giữ lại ít nhất 1 danh mục hàng hóa!');
+      return;
+    }
+    const catName = effectiveCategories[idx];
+    const remaining = effectiveCategories.filter((_, i) => i !== idx);
+    const fallbackCat = remaining[0];
+    const countInCat = menuItems.filter(m => m.category === catName).length;
+    if (
+      countInCat > 0 &&
+      !window.confirm(
+        `Danh mục "${catName}" đang có ${countInCat} món. Nếu xóa, các món này sẽ chuyển sang "${fallbackCat}". Tiếp tục?`
+      )
+    ) {
+      return;
+    }
+    if (countInCat > 0) {
+      const movedDishes = menuItems
+        .filter(m => m.category === catName)
+        .map(m => ({ ...m, category: fallbackCat, updatedAt: new Date().toISOString() }));
+      setMenuItems(prev =>
+        prev.map(m => (m.category === catName ? { ...m, category: fallbackCat } : m))
+      );
+      if (cloudItemCount > 0) {
+        await Promise.all(movedDishes.map(d => upsertTetMenuItemToCloud(d)));
+      }
+    }
+    if (menuCatFilter === catName) setMenuCatFilter('ALL');
+    await handleSaveConfig({ ...config, categories: remaining }, true);
+    showToast(`Đã xóa danh mục "${catName}"!`);
   };
 
   const handleSaveConfig = async (nextCfg: TetStoreConfig, quiet = false) => {
@@ -445,7 +804,7 @@ export const TetAdminPage: React.FC = () => {
       id: `TET_${Date.now()}`,
       stt: maxStt + 1,
       name: '',
-      category: TET_CATEGORIES[0],
+      category: effectiveCategories[0] || TET_CATEGORIES[0],
       unit: 'Hộp',
       preorderPrice: 100000,
       tetPrice: 110000,
@@ -682,17 +1041,17 @@ export const TetAdminPage: React.FC = () => {
               <p className="text-[11px] font-bold text-slate-500">Tổng đơn Tết hiệu lực</p>
               <p className="text-2xl font-black text-slate-900 mt-0.5">{orderStats.totalCount}</p>
             </div>
+            <div className="bg-white rounded-2xl p-3.5 border border-sky-200 shadow-2xs">
+              <p className="text-[11px] font-bold text-sky-700">Tổng số khách đặt</p>
+              <p className="text-2xl font-black text-sky-800 mt-0.5">{orderStats.uniqueCustomerCount}</p>
+            </div>
             <div className="bg-white rounded-2xl p-3.5 border border-rose-200 shadow-2xs">
               <p className="text-[11px] font-bold text-rose-600">Đơn mới chưa chốt</p>
               <p className="text-2xl font-black text-rose-700 mt-0.5">{orderStats.newCount}</p>
             </div>
             <div className="bg-white rounded-2xl p-3.5 border border-slate-200 shadow-2xs">
-              <p className="text-[11px] font-bold text-slate-500">Doanh thu dự kiến</p>
+              <p className="text-[11px] font-bold text-slate-500">Doanh thu tiền hàng dự kiến</p>
               <p className="text-xl font-black text-red-700 mt-0.5">{formatVND(orderStats.totalRevenue)}</p>
-            </div>
-            <div className="bg-white rounded-2xl p-3.5 border border-emerald-200 shadow-2xs">
-              <p className="text-[11px] font-bold text-emerald-700">Tiền cọc đã thu</p>
-              <p className="text-xl font-black text-emerald-700 mt-0.5">{formatVND(orderStats.totalDeposited)}</p>
             </div>
           </div>
 
@@ -757,6 +1116,9 @@ export const TetAdminPage: React.FC = () => {
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
               {filteredOrders.map(ord => {
                 const st = STATUS_META[ord.status] || STATUS_META.new;
+                const isPickup = isPickupDeliveryMethod(ord.deliveryMethod);
+                const linkState = resolveOrderLinkDraft(ord);
+
                 return (
                   <div
                     key={ord.id}
@@ -770,8 +1132,13 @@ export const TetAdminPage: React.FC = () => {
                             {st.label}
                           </span>
                           <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-50 text-red-700 border border-red-200">
-                            Giao {ord.deliveryDateLunar} ({ord.deliveryDateSolar})
+                            {isPickup ? 'Lấy' : 'Giao'} {ord.deliveryDateLunar} ({ord.deliveryDateSolar})
                           </span>
+                          {isPickup && (
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200">
+                              {getDeliveryMethodLabel(ord.deliveryMethod)}
+                            </span>
+                          )}
                         </div>
                         <p className="text-[11px] text-slate-500 mt-0.5">
                           Đặt lúc {new Date(ord.createdAt).toLocaleString('vi-VN')} • {ord.deliveryTimeSlot}
@@ -779,14 +1146,7 @@ export const TetAdminPage: React.FC = () => {
                       </div>
                       <div className="text-right">
                         <p className="text-base font-black text-red-700">{formatVND(ord.subtotal)}</p>
-                        {ord.depositAmount > 0 && (
-                          <p className="text-[11px] font-bold text-slate-600">
-                            Cọc: {formatVND(ord.depositAmount)}{' '}
-                            <span className={ord.depositPaid ? 'text-emerald-600' : 'text-amber-600'}>
-                              ({ord.depositPaid ? 'Đã thu' : 'Chưa thu'})
-                            </span>
-                          </p>
-                        )}
+                        <p className="text-[10px] font-semibold text-slate-500">Chưa gồm ship</p>
                       </div>
                     </div>
 
@@ -794,7 +1154,11 @@ export const TetAdminPage: React.FC = () => {
                       <p className="font-bold text-slate-900">
                         {ord.customerName} • <span className="font-mono">{ord.customerPhone}</span>
                       </p>
-                      <p className="text-slate-600">{ord.customerAddress}</p>
+                      <p className="text-slate-600">
+                        {isPickup
+                          ? `${getDeliveryMethodLabel(ord.deliveryMethod)} (giờ thống nhất riêng với shop)`
+                          : ord.customerAddress}
+                      </p>
                       {ord.note && <p className="text-amber-800 italic">Ghi chú: {ord.note}</p>}
                       {ord.linkedPosOrderId && (
                         <p className="text-emerald-700 font-bold">
@@ -802,6 +1166,158 @@ export const TetAdminPage: React.FC = () => {
                         </p>
                       )}
                     </div>
+
+                    {/* 4A Smart CRM Customer Resolution Block */}
+                    {ord.status !== 'cancelled' && (
+                      <div
+                        className={`rounded-xl p-2.5 border text-xs space-y-2 ${
+                          linkState.selectedCustomer
+                            ? 'bg-emerald-50/70 border-emerald-200'
+                            : linkState.match.matchType === 'possible_name'
+                            ? 'bg-amber-50 border-amber-300'
+                            : 'bg-slate-50 border-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {linkState.selectedCustomer ? (
+                              <>
+                                <UserCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                                <span className="font-bold text-emerald-900 truncate">
+                                  Gắn khách POS: {linkState.selectedCustomer.name} ({linkState.selectedCustomer.phone})
+                                </span>
+                              </>
+                            ) : linkState.match.matchType === 'possible_name' ? (
+                              <>
+                                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                                <span className="font-bold text-amber-950">
+                                  Trùng tên trong POS ({linkState.match.nameMatches.length} gợi ý) — Gắn khách cũ để tránh tạo trùng!
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <UserPlus className="w-4 h-4 text-slate-600 shrink-0" />
+                                <span className="font-bold text-slate-700">
+                                  Khách mới (tạo hồ sơ mới khi đẩy POS)
+                                </span>
+                              </>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setOrderDraft(ord.id, cur => ({
+                                  ...cur,
+                                  showPicker: !cur.showPicker,
+                                }))
+                              }
+                              className="px-2 py-1 rounded-lg bg-white border border-slate-300 hover:border-amber-500 text-slate-800 font-bold text-[11px]"
+                            >
+                              {linkState.showPicker ? 'Đóng tìm khách' : linkState.selectedCustomer ? 'Đổi khách khác' : 'Chọn khách trong POS'}
+                            </button>
+                            {linkState.selectedCustomer && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOrderDraft(ord.id, () => ({
+                                    mode: 'new',
+                                    customerId: undefined,
+                                    showPicker: false,
+                                    addPhone2: false,
+                                    addAddr2: false,
+                                  }))
+                                }
+                                className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:text-rose-700 text-slate-600 font-semibold text-[11px]"
+                              >
+                                Tách thành khách mới
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* One-tap suggestion pills for possible name or multi-phone matches */}
+                        {!linkState.selectedCustomer && linkState.match.nameMatches.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {linkState.match.nameMatches.slice(0, 3).map(cand => (
+                              <button
+                                key={cand.id}
+                                type="button"
+                                onClick={() =>
+                                  setOrderDraft(ord.id, () => ({
+                                    mode: 'existing',
+                                    customerId: cand.id,
+                                    showPicker: false,
+                                    addPhone2: true,
+                                    addAddr2: !isPickup,
+                                  }))
+                                }
+                                className="px-2 py-1 rounded-lg bg-white border border-amber-400 hover:bg-amber-100 text-amber-950 font-bold text-[11px]"
+                              >
+                                Gắn: {cand.name} ({cand.phone || 'chưa có SĐT'})
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {linkState.showPicker && (
+                          <div className="pt-1">
+                            <CustomerCombobox
+                              customers={customers}
+                              selectedCustomerId={linkState.selectedCustomer?.id || ''}
+                              onSelectCustomer={c =>
+                                setOrderDraft(ord.id, () => ({
+                                  mode: 'existing',
+                                  customerId: c.id,
+                                  showPicker: false,
+                                  addPhone2: true,
+                                  addAddr2: !isPickup,
+                                }))
+                              }
+                            />
+                          </div>
+                        )}
+
+                        {linkState.selectedCustomer &&
+                          (linkState.diffs.hasNewPhone || linkState.diffs.hasNewAddress) && (
+                            <div className="flex flex-wrap gap-3 pt-1 text-[11px] text-slate-700">
+                              {linkState.diffs.hasNewPhone && (
+                                <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold">
+                                  <input
+                                    type="checkbox"
+                                    checked={linkState.addPhone2}
+                                    onChange={e =>
+                                      setOrderDraft(ord.id, cur => ({
+                                        ...cur,
+                                        addPhone2: e.target.checked,
+                                      }))
+                                    }
+                                    className="accent-emerald-600"
+                                  />
+                                  <span>Lưu thêm {ord.customerPhone} vào SĐT phụ</span>
+                                </label>
+                              )}
+                              {linkState.diffs.hasNewAddress && (
+                                <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold">
+                                  <input
+                                    type="checkbox"
+                                    checked={linkState.addAddr2}
+                                    onChange={e =>
+                                      setOrderDraft(ord.id, cur => ({
+                                        ...cur,
+                                        addAddr2: e.target.checked,
+                                      }))
+                                    }
+                                    className="accent-emerald-600"
+                                  />
+                                  <span>Lưu thêm Đ/c mới vào hồ sơ khách</span>
+                                </label>
+                              )}
+                            </div>
+                          )}
+                      </div>
+                    )}
 
                     <div className="divide-y divide-dashed divide-slate-200 text-xs max-h-40 overflow-y-auto">
                       {ord.items.map((it, idx) => (
@@ -814,7 +1330,7 @@ export const TetAdminPage: React.FC = () => {
                               </span>
                             )}
                             <span className="text-slate-500 ml-1">
-                              × {it.qty} ({it.unit})
+                              × {formatDisplayQty(it.qty)} ({it.unit})
                             </span>
                             {it.note && <p className="text-[10px] text-amber-700 italic">↳ {it.note}</p>}
                           </div>
@@ -834,25 +1350,31 @@ export const TetAdminPage: React.FC = () => {
                             className="px-2.5 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-800 font-bold flex items-center gap-1"
                           >
                             <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Xác nhận đơn</span>
+                            <span>Xác nhận</span>
                           </button>
                         )}
-                        {!ord.depositPaid && ord.depositAmount > 0 && ord.status !== 'cancelled' && (
+                        {ord.status !== 'cancelled' && (
                           <button
                             type="button"
-                            onClick={() =>
-                              handleUpdateOrderStatus(
-                                ord,
-                                ord.status === 'new' ? 'deposited' : ord.status,
-                                true
-                              )
-                            }
-                            className="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold flex items-center gap-1"
+                            onClick={() => {
+                              setAddDishSelectKey('');
+                              setEditingPreorder(JSON.parse(JSON.stringify(ord)));
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold flex items-center gap-1"
                           >
-                            <Banknote className="w-3.5 h-3.5" />
-                            <span>Đánh dấu đã cọc</span>
+                            <Edit2 className="w-3.5 h-3.5" />
+                            <span>Sửa đơn</span>
                           </button>
                         )}
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadOrderBillPng(ord)}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold flex items-center gap-1"
+                          title="Tải ảnh Bill K80"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Ảnh Bill</span>
+                        </button>
                         {ord.status !== 'cancelled' && (
                           <button
                             type="button"
@@ -893,100 +1415,168 @@ export const TetAdminPage: React.FC = () => {
       )}
 
       {/* =================================================================== */}
-      {/* TAB 2: TỔNG HỢP BẾP THEO NGÀY */}
+      {/* TAB 2: TỔNG HỢP BẾP & KHÁCH ĐẶT THEO NGÀY */}
       {/* =================================================================== */}
       {activeTab === 'kitchen' && (
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-2xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="font-black text-base text-slate-900">
-                Bảng Tổng hợp Số lượng Món cần Chuẩn bị (Bếp)
-              </h2>
-              <p className="text-xs text-slate-500">
-                Tự động cộng dồn số lượng từng món từ tất cả đơn hợp lệ (trừ đơn đã hủy).
-              </p>
+        <div className="space-y-4">
+          {/* Daily Customer & Order Summary Grid (15 am - 27 am) */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3 shadow-2xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Users className="w-4 h-4 text-red-700" />
+                <div>
+                  <h2 className="font-black text-sm sm:text-base text-slate-900">
+                    Thống kê Số Khách & Đơn đặt theo từng Ngày Âm (15 âm – 27 âm)
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Bấm trực tiếp vào ngày bất kỳ để lọc bảng chuẩn bị món cho ngày đó.
+                  </p>
+                </div>
+              </div>
+              {kitchenDateFilter !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setKitchenDateFilter('ALL')}
+                  className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-extrabold text-slate-800"
+                >
+                  Xem tất cả ngày
+                </button>
+              )}
             </div>
-            <div className="flex items-center gap-2">
-              <select
-                value={kitchenDateFilter}
-                onChange={e => setKitchenDateFilter(e.target.value)}
-                className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white"
-              >
-                <option value="ALL">Tất cả các ngày (15 – 27 âm)</option>
-                {config.deliveryDates.map(d => (
-                  <option key={d.lunar} value={d.lunar}>
-                    {d.lunar} ({d.solar})
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                onClick={handleExportKitchenExcel}
-                disabled={kitchenRows.length === 0}
-                className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold flex items-center gap-1.5"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Xuất Excel Bếp</span>
-              </button>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 xl:grid-cols-7 gap-2">
+              {dailyCustomerStats.map(d => {
+                const isSelected = kitchenDateFilter === d.lunar;
+                return (
+                  <button
+                    key={d.lunar}
+                    type="button"
+                    onClick={() => setKitchenDateFilter(isSelected ? 'ALL' : d.lunar)}
+                    className={`p-2.5 rounded-xl border text-left transition space-y-1 ${
+                      isSelected
+                        ? 'bg-red-700 border-red-700 text-white shadow-sm'
+                        : d.orderCount > 0
+                        ? 'bg-amber-50/70 border-amber-300 hover:border-red-400 text-slate-900'
+                        : 'bg-slate-50 border-slate-200 text-slate-400'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-black text-xs">{d.lunar}</span>
+                      <span className={`text-[10px] ${isSelected ? 'text-amber-100' : 'text-slate-500'}`}>
+                        {d.solar.slice(0, 5)}
+                      </span>
+                    </div>
+                    <div className="text-sm font-black">
+                      {d.uniqueCustomerCount} khách{' '}
+                      <span className={`text-[11px] font-bold ${isSelected ? 'text-amber-200' : 'text-slate-600'}`}>
+                        ({d.orderCount} đơn)
+                      </span>
+                    </div>
+                    {d.orderCount > 0 && (
+                      <div className={`text-[10px] font-semibold leading-tight ${isSelected ? 'text-amber-100' : 'text-slate-600'}`}>
+                        {d.deliveryCount > 0 && <span>{d.deliveryCount} giao </span>}
+                        {d.pickupCount > 0 && <span>• {d.pickupCount} lấy</span>}
+                        <p className="font-extrabold mt-0.5">{formatVND(d.totalRevenue)}</p>
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          {kitchenRows.length === 0 ? (
-            <div className="py-10 text-center text-slate-500 text-sm font-semibold">
-              Chưa có món nào cần chuẩn bị trong ngày đã chọn.
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left border-collapse">
-                <thead>
-                  <tr className="bg-slate-50 border-y border-slate-200 text-slate-600 font-extrabold uppercase">
-                    <th className="py-2.5 px-3">STT</th>
-                    <th className="py-2.5 px-3">Món ăn</th>
-                    <th className="py-2.5 px-3">Quy cách</th>
-                    <th className="py-2.5 px-3 text-center">Tổng SL</th>
-                    <th className="py-2.5 px-3 text-center">Số đơn</th>
-                    <th className="py-2.5 px-3">Phân bổ theo ngày trả hàng</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {kitchenRows.map(row => (
-                    <tr key={row.key} className="hover:bg-amber-50/40">
-                      <td className="py-2.5 px-3 font-bold text-slate-500">#{row.stt}</td>
-                      <td className="py-2.5 px-3 font-extrabold text-slate-900">
-                        {row.name}
-                        {row.variantLabel && (
-                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">
-                            {row.variantLabel}
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-600">{row.unit}</td>
-                      <td className="py-2.5 px-3 text-center">
-                        <span className="px-2.5 py-1 rounded-lg bg-red-50 text-red-700 font-black text-sm">
-                          {row.totalQty}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 text-center font-bold text-slate-700">
-                        {row.orderCount}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <div className="flex flex-wrap gap-1">
-                          {Object.entries(row.byDate).map(([lunar, q]) => (
-                            <span
-                              key={lunar}
-                              className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold"
-                            >
-                              {lunar}: <b>{q}</b>
-                            </span>
-                          ))}
-                        </div>
-                      </td>
-                    </tr>
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-2xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-black text-base text-slate-900">
+                  Bảng Tổng hợp Số lượng Từng Mặt Hàng cần Chuẩn bị (Bếp)
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Tự động cộng dồn tổng số lượng (bao gồm cả kg lẻ như 0.5kg) từ tất cả đơn hợp lệ.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <select
+                  value={kitchenDateFilter}
+                  onChange={e => setKitchenDateFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white"
+                >
+                  <option value="ALL">Tất cả các ngày (15 – 27 âm)</option>
+                  {config.deliveryDates.map(d => (
+                    <option key={d.lunar} value={d.lunar}>
+                      {d.lunar} ({d.solar})
+                    </option>
                   ))}
-                </tbody>
-              </table>
+                </select>
+                <button
+                  type="button"
+                  onClick={handleExportKitchenExcel}
+                  disabled={kitchenRows.length === 0 && dailyCustomerStats.every(d => d.orderCount === 0)}
+                  className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Xuất Excel Bếp</span>
+                </button>
+              </div>
             </div>
-          )}
+
+            {kitchenRows.length === 0 ? (
+              <div className="py-10 text-center text-slate-500 text-sm font-semibold">
+                Chưa có món nào cần chuẩn bị trong ngày đã chọn.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50 border-y border-slate-200 text-slate-600 font-extrabold uppercase">
+                      <th className="py-2.5 px-3">STT</th>
+                      <th className="py-2.5 px-3">Món ăn</th>
+                      <th className="py-2.5 px-3">Quy cách</th>
+                      <th className="py-2.5 px-3 text-center">Tổng SL</th>
+                      <th className="py-2.5 px-3 text-center">Số đơn</th>
+                      <th className="py-2.5 px-3">Phân bổ theo ngày trả hàng</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {kitchenRows.map(row => (
+                      <tr key={row.key} className="hover:bg-amber-50/40">
+                        <td className="py-2.5 px-3 font-bold text-slate-500">#{row.stt}</td>
+                        <td className="py-2.5 px-3 font-extrabold text-slate-900">
+                          {row.name}
+                          {row.variantLabel && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">
+                              {row.variantLabel}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600">{row.unit}</td>
+                        <td className="py-2.5 px-3 text-center">
+                          <span className="px-2.5 py-1 rounded-lg bg-red-50 text-red-700 font-black text-sm">
+                            {formatDisplayQty(row.totalQty)}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-center font-bold text-slate-700">
+                          {row.orderCount}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="flex flex-wrap gap-1">
+                            {Object.entries(row.byDate).map(([lunar, q]) => (
+                              <span
+                                key={lunar}
+                                className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold"
+                              >
+                                {lunar}: <b>{formatDisplayQty(q)}</b>
+                              </span>
+                            ))}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1013,8 +1603,8 @@ export const TetAdminPage: React.FC = () => {
                 onChange={e => setMenuCatFilter(e.target.value)}
                 className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white"
               >
-                <option value="ALL">Tất cả 6 nhóm ({menuItems.length} món)</option>
-                {TET_CATEGORIES.map(c => (
+                <option value="ALL">Tất cả {effectiveCategories.length} nhóm ({menuItems.length} món)</option>
+                {effectiveCategories.map(c => (
                   <option key={c} value={c}>
                     {c}
                   </option>
@@ -1033,6 +1623,8 @@ export const TetAdminPage: React.FC = () => {
                 <span>
                   {cloudItemCount === 0
                     ? 'Nạp 79 món Tết lên Cloud'
+                    : needsDescriptionOrPriceCleanup
+                    ? 'Đồng bộ Menu (Xóa mô tả & Sửa giá Chim quay)'
                     : `Đồng bộ Menu lên Cloud (${cloudItemCount} món)`}
                 </span>
               </button>
@@ -1047,6 +1639,13 @@ export const TetAdminPage: React.FC = () => {
             </div>
           </div>
 
+          <div className="bg-amber-50/70 border border-amber-200 rounded-2xl px-4 py-2.5 text-xs text-amber-950 font-semibold flex items-center gap-2">
+            <Camera className="w-4 h-4 text-red-700 shrink-0" />
+            <span>
+              <b>Mẹo thay ảnh nhanh cho Hằng:</b> Chạm thẳng vào ô ảnh bên trái của từng món dưới đây để chọn ảnh từ điện thoại/máy tính — hệ thống tự nén nhẹ & lưu thẳng lên Cloud trong 1 chạm!
+            </span>
+          </div>
+
           {/* Dish Management Grid */}
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
             {filteredMenuItems.map(dish => (
@@ -1056,7 +1655,11 @@ export const TetAdminPage: React.FC = () => {
                   !dish.isActive ? 'opacity-50 border-slate-200' : 'border-slate-200'
                 }`}
               >
-                <div className="w-16 h-16 rounded-xl bg-amber-50 border border-amber-200 shrink-0 overflow-hidden flex items-center justify-center relative">
+                {/* 5.1 Direct 1-Tap Photo Upload Thumbnail */}
+                <label
+                  className="w-16 h-16 rounded-xl bg-amber-50 border border-amber-200 shrink-0 overflow-hidden flex items-center justify-center relative cursor-pointer group"
+                  title="Chạm để thay ảnh món này ngay lập tức"
+                >
                   {dish.imageUrl ? (
                     <img src={dish.imageUrl} alt={dish.name} className="w-full h-full object-cover" />
                   ) : (
@@ -1065,7 +1668,21 @@ export const TetAdminPage: React.FC = () => {
                   <span className="absolute top-0.5 left-0.5 bg-slate-900/75 text-white text-[9px] font-bold px-1 rounded">
                     #{dish.stt}
                   </span>
-                </div>
+                  <span className="absolute bottom-0.5 right-0.5 bg-red-700/90 text-white p-1 rounded-md shadow-xs group-hover:scale-110 transition">
+                    {uploadingDishId === dish.id ? (
+                      <RefreshCw className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Camera className="w-3 h-3" />
+                    )}
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    disabled={uploadingDishId === dish.id}
+                    onChange={e => handleQuickDishImageUpload(dish, e)}
+                    className="hidden"
+                  />
+                </label>
 
                 <div className="flex-1 min-w-0 flex flex-col justify-between gap-1.5">
                   <div>
@@ -1130,21 +1747,153 @@ export const TetAdminPage: React.FC = () => {
             ))}
           </div>
 
+          {/* Dynamic Category Management */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3 shadow-2xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-black text-base text-slate-900">
+                  Quản lý Danh mục hàng hóa ({effectiveCategories.length} nhóm)
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Thêm, đổi tên, sắp xếp thứ tự hoặc xóa nhóm món hiển thị trên trang khách.
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={newCategoryName}
+                  onChange={e => setNewCategoryName(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddCategory();
+                    }
+                  }}
+                  placeholder="Tên danh mục mới..."
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold min-w-[180px]"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddCategory}
+                  className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Thêm nhóm</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
+              {effectiveCategories.map((cat, idx) => {
+                const count = menuItems.filter(m => m.category === cat).length;
+                const isRenaming = renamingCategoryIdx === idx;
+                return (
+                  <div
+                    key={`${cat}-${idx}`}
+                    className="flex items-center justify-between gap-2 p-2.5 rounded-xl border border-slate-200 bg-slate-50"
+                  >
+                    <div className="flex-1 min-w-0">
+                      {isRenaming ? (
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="text"
+                            value={renamingCategoryValue}
+                            onChange={e => setRenamingCategoryValue(e.target.value)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleRenameCategory(idx);
+                              }
+                            }}
+                            autoFocus
+                            className="w-full px-2 py-1 rounded-lg border border-amber-400 bg-white font-bold"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleRenameCategory(idx)}
+                            className="px-2 py-1 rounded-lg bg-emerald-600 text-white font-bold"
+                          >
+                            Lưu
+                          </button>
+                        </div>
+                      ) : (
+                        <p className="font-bold text-slate-900 truncate">
+                          {cat} <span className="text-slate-500 font-semibold">({count} món)</span>
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => handleMoveCategory(idx, -1)}
+                        className="p-1 rounded bg-white border border-slate-200 disabled:opacity-40"
+                        title="Lên"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === effectiveCategories.length - 1}
+                        onClick={() => handleMoveCategory(idx, 1)}
+                        className="p-1 rounded bg-white border border-slate-200 disabled:opacity-40"
+                        title="Xuống"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRenamingCategoryIdx(idx);
+                          setRenamingCategoryValue(cat);
+                        }}
+                        className="p-1 rounded bg-white border border-slate-200 text-amber-700"
+                        title="Đổi tên danh mục"
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCategory(idx)}
+                        className="p-1 rounded bg-white border border-slate-200 text-rose-600"
+                        title="Xóa danh mục"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Storefront Config Panel */}
           <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4 shadow-2xs">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-black text-base text-slate-900">
-                Cài đặt Trang Đặt Đồ Tết & Chuyển khoản VietQR
+                Cài đặt Trang Đặt Đồ Tết & Chính sách Freeship
               </h3>
-              <button
-                type="button"
-                onClick={() => handleSaveConfig(config)}
-                disabled={isSaving}
-                className="px-4 py-2 rounded-xl bg-red-700 hover:bg-red-800 text-white font-extrabold text-xs flex items-center gap-1.5"
-              >
-                <Save className="w-3.5 h-3.5" />
-                <span>Lưu cài đặt Tết</span>
-              </button>
+              <div className="flex items-center gap-2">
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(TET_SCHEMA_UPGRADE_SQL, 'sql')}
+                    className="px-3 py-2 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-950 font-extrabold text-xs flex items-center gap-1.5"
+                  >
+                    {copiedId === 'sql' ? <Check className="w-3.5 h-3.5" /> : <Database className="w-3.5 h-3.5" />}
+                    <span>{copiedId === 'sql' ? 'Đã copy SQL!' : 'Copy SQL nâng cấp Tết'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleSaveConfig(config)}
+                  disabled={isSaving}
+                  className="px-4 py-2 rounded-xl bg-red-700 hover:bg-red-800 text-white font-extrabold text-xs flex items-center gap-1.5"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Lưu cài đặt Tết</span>
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
@@ -1167,37 +1916,6 @@ export const TetAdminPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="font-bold text-slate-600 block mb-1">Tỷ lệ cọc mặc định (%)</label>
-                <select
-                  value={config.depositPercent}
-                  onChange={e => setConfig(c => ({ ...c, depositPercent: Number(e.target.value) }))}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold bg-white"
-                >
-                  <option value={0}>0% (Không bắt cọc)</option>
-                  <option value={30}>30% tổng đơn</option>
-                  <option value={50}>50% tổng đơn (Khuyên dùng)</option>
-                  <option value={100}>100% chuyển khoản</option>
-                </select>
-              </div>
-              <div>
-                <label className="font-bold text-slate-600 block mb-1">Mã Ngân hàng VietQR</label>
-                <input
-                  type="text"
-                  value={config.bankCode}
-                  onChange={e => setConfig(c => ({ ...c, bankCode: e.target.value }))}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold"
-                />
-              </div>
-              <div>
-                <label className="font-bold text-slate-600 block mb-1">Số tài khoản nhận cọc</label>
-                <input
-                  type="text"
-                  value={config.bankAccount}
-                  onChange={e => setConfig(c => ({ ...c, bankAccount: e.target.value }))}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono font-bold"
-                />
-              </div>
-              <div>
                 <label className="font-bold text-slate-600 block mb-1">Link Facebook / Messenger nhận bill</label>
                 <input
                   type="url"
@@ -1208,21 +1926,26 @@ export const TetAdminPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="font-bold text-slate-600 block mb-1">Ghi chú chuyển khoản</label>
+                <label className="font-bold text-slate-600 block mb-1">Ngưỡng Freeship (đ)</label>
                 <input
-                  type="text"
-                  value={config.bankNote}
-                  onChange={e => setConfig(c => ({ ...c, bankNote: e.target.value }))}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-medium"
+                  type="number"
+                  step={100000}
+                  min={0}
+                  value={config.freeShipThreshold ?? 2000000}
+                  onChange={e =>
+                    setConfig(c => ({ ...c, freeShipThreshold: Math.max(0, Number(e.target.value) || 0) }))
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold text-red-700"
                 />
               </div>
-              <div>
-                <label className="font-bold text-slate-600 block mb-1">Chủ tài khoản</label>
+              <div className="md:col-span-2">
+                <label className="font-bold text-slate-600 block mb-1">Ghi chú chính sách ship (hiển thị trên bill khách)</label>
                 <input
                   type="text"
-                  value={config.bankAccountName}
-                  onChange={e => setConfig(c => ({ ...c, bankAccountName: e.target.value }))}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold"
+                  value={config.shipPolicyNote || ''}
+                  onChange={e => setConfig(c => ({ ...c, shipPolicyNote: e.target.value }))}
+                  placeholder="Chưa gồm phí ship (30k 5 quận nội thành cũ & Long Biên; 40k quận khác)..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-medium"
                 />
               </div>
               <div className="md:col-span-3 bg-amber-50/60 border border-amber-200 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1357,7 +2080,7 @@ export const TetAdminPage: React.FC = () => {
                   onChange={e => setEditingDish(d => (d ? { ...d, category: e.target.value } : null))}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold bg-white"
                 >
-                  {TET_CATEGORIES.map(c => (
+                  {effectiveCategories.map(c => (
                     <option key={c} value={c}>
                       {c}
                     </option>
@@ -1413,19 +2136,6 @@ export const TetAdminPage: React.FC = () => {
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold text-center text-base"
                 />
               </div>
-            </div>
-
-            <div>
-              <label className="font-bold text-slate-600 block mb-1">Mô tả chi tiết món</label>
-              <textarea
-                rows={3}
-                value={editingDish.description}
-                onChange={e =>
-                  setEditingDish(d => (d ? { ...d, description: e.target.value } : null))
-                }
-                placeholder="Thành phần, cách chế biến, hướng dẫn bảo quản..."
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 font-medium resize-none"
-              />
             </div>
 
             {/* Dish Photo Upload & Preview */}
@@ -1592,6 +2302,331 @@ export const TetAdminPage: React.FC = () => {
               >
                 <Save className="w-3.5 h-3.5" />
                 <span>Lưu món ăn</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* MODAL: OWNER EDIT TET PREORDER (2A) */}
+      {/* =================================================================== */}
+      {editingPreorder && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
+          onClick={() => setEditingPreorder(null)}
+        >
+          <form
+            onSubmit={handleSaveEditedPreorder}
+            onClick={e => e.stopPropagation()}
+            className="bg-white w-full max-w-2xl rounded-2xl p-4 sm:p-5 space-y-3 shadow-2xl max-h-[90vh] overflow-y-auto text-xs"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-black text-slate-900">
+                Chỉnh sửa Bill đặt Tết #{editingPreorder.id}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingPreorder(null)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label className="font-bold text-slate-600 block mb-1">Tên khách hàng *</label>
+                <input
+                  type="text"
+                  required
+                  value={editingPreorder.customerName}
+                  onChange={e =>
+                    setEditingPreorder(p => (p ? { ...p, customerName: e.target.value } : null))
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-600 block mb-1">Số điện thoại *</label>
+                <input
+                  type="text"
+                  required
+                  value={editingPreorder.customerPhone}
+                  onChange={e =>
+                    setEditingPreorder(p => (p ? { ...p, customerPhone: e.target.value } : null))
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-600 block mb-1">Hình thức nhận hàng</label>
+                <select
+                  value={editingPreorder.deliveryMethod || 'delivery'}
+                  onChange={e => {
+                    const method = e.target.value as TetDeliveryMethod;
+                    setEditingPreorder(p =>
+                      p
+                        ? {
+                            ...p,
+                            deliveryMethod: method,
+                            customerAddress: isPickupDeliveryMethod(method)
+                              ? getDeliveryMethodLabel(method)
+                              : p.customerAddress.startsWith('Tự qua lấy')
+                              ? ''
+                              : p.customerAddress,
+                          }
+                        : null
+                    );
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold bg-white"
+                >
+                  <option value="delivery">Giao tận nơi</option>
+                  <option value="pickup_doi_can">Tự qua lấy tại Đội Cấn</option>
+                  <option value="pickup_long_bien">Tự qua lấy tại Long Biên</option>
+                </select>
+              </div>
+              <div>
+                <label className="font-bold text-slate-600 block mb-1">Ngày trả hàng (Âm lịch)</label>
+                <select
+                  value={editingPreorder.deliveryDateLunar}
+                  onChange={e => {
+                    const found = config.deliveryDates.find(d => d.lunar === e.target.value);
+                    setEditingPreorder(p =>
+                      p
+                        ? {
+                            ...p,
+                            deliveryDateLunar: e.target.value,
+                            deliveryDateSolar: found?.solar || p.deliveryDateSolar,
+                          }
+                        : null
+                    );
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold bg-white"
+                >
+                  {config.deliveryDates.map(d => (
+                    <option key={d.lunar} value={d.lunar}>
+                      {d.lunar} ({d.solar})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {!isPickupDeliveryMethod(editingPreorder.deliveryMethod) && (
+                <>
+                  <div className="sm:col-span-2">
+                    <label className="font-bold text-slate-600 block mb-1">Địa chỉ giao hàng</label>
+                    <input
+                      type="text"
+                      value={editingPreorder.customerAddress}
+                      onChange={e =>
+                        setEditingPreorder(p =>
+                          p ? { ...p, customerAddress: e.target.value } : null
+                        )
+                      }
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 font-medium"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold text-slate-600 block mb-1">Khung giờ giao</label>
+                    <select
+                      value={editingPreorder.deliveryTimeSlot}
+                      onChange={e =>
+                        setEditingPreorder(p =>
+                          p ? { ...p, deliveryTimeSlot: e.target.value } : null
+                        )
+                      }
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 font-bold bg-white"
+                    >
+                      {config.timeSlots.map(slot => (
+                        <option key={slot} value={slot}>
+                          {slot}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </>
+              )}
+              <div className={isPickupDeliveryMethod(editingPreorder.deliveryMethod) ? 'sm:col-span-2' : ''}>
+                <label className="font-bold text-slate-600 block mb-1">Ghi chú đơn</label>
+                <input
+                  type="text"
+                  value={editingPreorder.note}
+                  onChange={e =>
+                    setEditingPreorder(p => (p ? { ...p, note: e.target.value } : null))
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-medium"
+                />
+              </div>
+            </div>
+
+            {/* Order Items Editor */}
+            <div className="bg-slate-50 rounded-xl border border-slate-200 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-extrabold text-slate-800">Danh sách món (hỗ trợ nhập số kg lẻ)</p>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={addDishSelectKey}
+                    onChange={e => setAddDishSelectKey(e.target.value)}
+                    className="px-2 py-1.5 rounded-lg border border-slate-200 bg-white max-w-[230px] font-semibold"
+                  >
+                    <option value="">+ Chọn món thêm vào bill...</option>
+                    {menuItems
+                      .slice()
+                      .sort((a, b) => a.stt - b.stt)
+                      .flatMap(dish =>
+                        dish.variants && dish.variants.length > 0
+                          ? dish.variants.map(v => (
+                              <option key={`${dish.id}::${v.id}`} value={`${dish.id}::${v.id}`}>
+                                #{dish.stt} {dish.name} ({v.label})
+                              </option>
+                            ))
+                          : [
+                              <option key={dish.id} value={dish.id}>
+                                #{dish.stt} {dish.name} ({dish.unit})
+                              </option>,
+                            ]
+                      )}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!addDishSelectKey}
+                    onClick={() => {
+                      if (!addDishSelectKey) return;
+                      const [dishId, varId] = addDishSelectKey.split('::');
+                      const dish = menuItems.find(m => m.id === dishId);
+                      if (!dish) return;
+                      const variant = varId
+                        ? dish.variants?.find(v => v.id === varId)
+                        : undefined;
+                      const tier = editingPreorder.priceTier || config.activePriceTier;
+                      const price = getEffectiveTetItemPrice(dish, tier, variant?.id);
+                      const initQty = isDecimalTetUnit(dish.unit, dish.name) ? 0.5 : 1;
+                      setEditingPreorder(p => {
+                        if (!p) return null;
+                        const existingIdx = p.items.findIndex(
+                          it => it.itemId === dish.id && (it.variantId || '') === (variant?.id || '')
+                        );
+                        if (existingIdx >= 0) {
+                          const nextItems = p.items.map((it, idx) =>
+                            idx === existingIdx
+                              ? {
+                                  ...it,
+                                  qty: Math.round((it.qty + initQty) * 1000) / 1000,
+                                  lineTotal: Math.round((it.qty + initQty) * it.unitPrice),
+                                }
+                              : it
+                          );
+                          return { ...p, items: nextItems };
+                        }
+                        return {
+                          ...p,
+                          items: [
+                            ...p.items,
+                            {
+                              itemId: dish.id,
+                              stt: dish.stt,
+                              name: dish.name,
+                              variantId: variant?.id,
+                              variantLabel: variant?.label,
+                              unit: dish.unit,
+                              qty: initQty,
+                              unitPrice: price,
+                              lineTotal: Math.round(initQty * price),
+                            },
+                          ],
+                        };
+                      });
+                      setAddDishSelectKey('');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-red-700 disabled:opacity-40 text-white font-bold"
+                  >
+                    Thêm
+                  </button>
+                </div>
+              </div>
+
+              <div className="divide-y divide-slate-200 max-h-60 overflow-y-auto">
+                {editingPreorder.items.map((it, idx) => (
+                  <div key={`${it.itemId}_${it.variantId || idx}`} className="py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <p className="font-bold text-slate-900 truncate">
+                        {it.name}
+                        {it.variantLabel ? ` (${it.variantLabel})` : ''}
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        {formatVND(it.unitPrice)} / {it.unit}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={it.qty}
+                        onChange={e => {
+                          const q = parseQuantity(e.target.value);
+                          setEditingPreorder(p =>
+                            p
+                              ? {
+                                  ...p,
+                                  items: p.items.map((row, rIdx) =>
+                                    rIdx === idx
+                                      ? { ...row, qty: q, lineTotal: Math.round(q * row.unitPrice) }
+                                      : row
+                                  ),
+                                }
+                              : null
+                          );
+                        }}
+                        className="w-16 px-2 py-1 rounded-lg border border-slate-300 bg-white text-center font-black"
+                      />
+                      <span className="w-20 text-right font-black text-slate-900">
+                        {formatVND(Math.round(it.qty * it.unitPrice))}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingPreorder(p =>
+                            p ? { ...p, items: p.items.filter((_, rIdx) => rIdx !== idx) } : null
+                          )
+                        }
+                        className="p-1 text-slate-400 hover:text-rose-600"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-between pt-2 border-t border-slate-200 font-black text-sm">
+                <span>Tổng tiền hàng sau sửa:</span>
+                <span className="text-red-700 text-base">
+                  {formatVND(
+                    editingPreorder.items.reduce(
+                      (s, it) => s + Math.round((Number(it.qty) || 0) * (Number(it.unitPrice) || 0)),
+                      0
+                    )
+                  )}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setEditingPreorder(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 font-bold text-slate-600"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={isSaving}
+                className="px-4 py-2 rounded-xl bg-red-700 hover:bg-red-800 text-white font-extrabold flex items-center gap-1.5"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>Lưu cập nhật Bill</span>
               </button>
             </div>
           </form>

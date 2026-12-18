@@ -38,11 +38,15 @@ export const DEFAULT_TET_CONFIG: TetStoreConfig = {
   activePriceTier: 'preorder',
   preorderNote: 'Đặt trước giữ giá ưu đãi và giữ lịch giao đẹp',
   isOpen: true,
-  depositPercent: 50,
+  depositPercent: 0,
   bankCode: 'TCB',
   bankAccount: '10520110621010',
   bankAccountName: 'BÙI THỊ TUYẾT MAI',
   bankNote: 'Nội dung: Mã đơn + Tên/SĐT và gửi bill cho shop ạ',
+  categories: [...TET_CATEGORIES],
+  freeShipThreshold: 2000000,
+  shipPolicyNote:
+    'Chưa gồm phí ship (30k 5 quận nội thành cũ & Long Biên; 40k các quận còn lại — Shop chốt riêng sau).',
   deliveryDates: DEFAULT_TET_DELIVERY_DATES,
   timeSlots: [
     'Sáng (8h - 11h30)',
@@ -60,7 +64,7 @@ function makeItem(
   preorderK: number,
   tetK: number,
   emoji: string,
-  description = '',
+  _description = '',
   variants?: TetMenuItem['variants']
 ): TetMenuItem {
   return {
@@ -71,7 +75,7 @@ function makeItem(
     unit,
     preorderPrice: preorderK * 1000,
     tetPrice: tetK * 1000,
-    description,
+    description: '',
     imageUrl: '',
     emoji,
     variants,
@@ -125,7 +129,7 @@ export const INITIAL_TET_MENU_2027: TetMenuItem[] = [
   makeItem(8, 'Mọc nấm hương băm tay (chín sẵn)', CAT_TRADITIONAL, 'Hộp 500g', 140, 150, '🥣', 'Mọc giòn sần sật, thơm nấm hương, đã hấp chín sẵn chỉ việc thả lẩu/canh măng.'),
   makeItem(9, 'Dạ dày quay ngũ vị kèm sốt chấm', CAT_TRADITIONAL, 'Cái 300g', 155, 165, '🍖', 'Dạ dày xử lý sạch, quay thơm giòn không hôi, kèm nước sốt chấm pha sẵn.'),
   makeItem(10, 'Chim câu nhồi thịt tần thuốc Bắc', CAT_TRADITIONAL, 'Con', 175, 185, '🍲', 'Chim bồ câu béo mềm nhồi thịt nấm hương mộc nhĩ, hầm vị thuốc Bắc bổ dưỡng.'),
-  makeItem(11, 'Chim câu quay sơ', CAT_TRADITIONAL, 'Con', 150, 160, '🍗', 'Chim câu tẩm ướp quay sơ, khách chiên/nồi chiên không dầu lại 10 phút là da giòn rụm.'),
+  makeItem(11, 'Chim câu quay sơ', CAT_TRADITIONAL, 'Con', 160, 170, '🍗', ''),
   makeItem(12, 'Set bò sốt tiêu đen kèm bánh bao', CAT_TRADITIONAL, 'Set', 155, 165, '🥩', 'Bò thăn mềm thấm sốt tiêu đen đậm đà, ăn kèm bánh bao chiên/hấp tiện lợi.'),
   makeItem(13, 'Khoai tây ta chiên sơ', CAT_TRADITIONAL, 'Hộp 1kg', 95, 105, '🍟', 'Khoai tây ta bở thơm đã chiên sơ, bảo quản ngăn đá dùng cực tiện ngày Tết.'),
   makeItem(14, 'Khoai lang kén', CAT_TRADITIONAL, 'Gói 500g', 45, 50, '🍠', 'Khoai lang kén bùi béo thơm mùi cốt dừa, rán lên giòn ngoài dẻo trong.'),

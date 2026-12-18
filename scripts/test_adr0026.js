@@ -31,9 +31,12 @@ const PROJECT_ROOT = path.resolve('.');
     assert.ok(!sttSet.has(item.stt), `Duplicate STT ${item.stt}`);
     sttSet.add(item.stt);
     assert.ok(item.name && item.unit && item.category, `Missing fields on STT ${item.stt}`);
+    assert.strictEqual(item.description, '', `Description must be stripped on STT ${item.stt}`);
     assert.ok(item.preorderPrice > 0 && item.tetPrice > 0, `Positive prices required on STT ${item.stt}`);
     assert.ok(TET_CATEGORIES.includes(item.category), `Unknown category on STT ${item.stt}: ${item.category}`);
   }
+  const chimQuay = INITIAL_TET_MENU_2027.find(i => i.stt === 11);
+  assert.ok(chimQuay && chimQuay.preorderPrice === 160000 && chimQuay.tetPrice === 170000, 'STT 11 Chim cau quay so must be 160k / 170k');
   assert.strictEqual(sttSet.size, 79);
 
   // Variant checks from PDF (#2, #3, #26, #38, #44)
@@ -119,6 +122,7 @@ const PROJECT_ROOT = path.resolve('.');
   assert.ok(msgText.includes('ĐƠN ĐẶT ĐỒ TẾT 2027 - #TET27-1001'));
   assert.ok(msgText.includes('620.000đ') && msgText.includes('23 âm (30/01/2027)'));
   assert.ok(!msgText.includes('(Hũ 300g) (200/300g - Hũ 300g)'), 'Messenger bill must not duplicate variant labels');
+  assert.ok(!msgText.includes('Tiền cọc:') && !msgText.includes('CK: '), 'Messenger bill must omit storefront payment/bank transfer lines');
 
   // Cancelled order must be excluded from kitchen totals
   const kitchen = aggregateKitchenSummaryByDate(sampleOrders, '23 âm');

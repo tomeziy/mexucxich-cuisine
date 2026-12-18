@@ -1,10 +1,64 @@
-import type { Order, OrderItem } from '../types/index.ts';
+import type { Customer, Order, OrderItem } from '../types/index.ts';
 import type {
+  TetDeliveryDateOption,
+  TetDeliveryMethod,
   TetMenuItem,
   TetPreorder,
   TetPriceTier,
   TetStoreConfig,
 } from '../types/tet.ts';
+import { formatDisplayQty } from './format.ts';
+import { isPhoneMatching, normalizeVietnamesePhone } from './excel.ts';
+import { removeVietnameseTones } from './vietnamese.ts';
+
+export function isDecimalTetUnit(unit: string, dishName?: string): boolean {
+  const cleanUnit = String(unit || '').trim().toLowerCase();
+  if (cleanUnit === 'kg') return true;
+  const cleanName = removeVietnameseTones(String(dishName || '').toLowerCase());
+  return cleanName.includes('aukobe') || cleanName.includes('luon ngong');
+}
+
+export function getDeliveryMethodLabel(method?: TetDeliveryMethod): string {
+  if (method === 'pickup_doi_can') return 'Tự qua lấy tại Đội Cấn';
+  if (method === 'pickup_long_bien') return 'Tự qua lấy tại Long Biên';
+  return 'Giao tận nơi';
+}
+
+export function isPickupDeliveryMethod(method?: TetDeliveryMethod): boolean {
+  return method === 'pickup_doi_can' || method === 'pickup_long_bien';
+}
+
+export function getFreeShipProgress(
+  subtotal: number,
+  threshold = 2000000
+): {
+  threshold: number;
+  isFreeShip: boolean;
+  remaining: number;
+  progressPercent: number;
+} {
+  const target = Math.max(0, Number(threshold) || 2000000);
+  const current = Math.max(0, Math.round(Number(subtotal) || 0));
+  const remaining = Math.max(0, target - current);
+  const isFreeShip = target > 0 && current >= target;
+  const progressPercent =
+    target > 0 ? Math.min(100, Math.round((current / target) * 100)) : 100;
+  return { threshold: target, isFreeShip, remaining, progressPercent };
+}
+
+export function generateTetEditToken(): string {
+  const chars = 'abcdef0123456789';
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  }
+  let token = '';
+  for (let i = 0; i < 32; i++) {
+    token += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return token;
+}
 
 export function getEffectiveTetItemPrice(
   item: Pick<TetMenuItem, 'preorderPrice' | 'tetPrice' | 'variants'>,
@@ -115,14 +169,26 @@ function formatMoneyPlain(amount: number): string {
 
 export function formatTetBillForMessenger(
   order: TetPreorder,
-  config?: Pick<TetStoreConfig, 'bankCode' | 'bankAccount' | 'bankAccountName' | 'hotline'>
+  config?: Pick<TetStoreConfig, 'hotline' | 'freeShipThreshold' | 'shipPolicyNote'>
 ): string {
+  const method = order.deliveryMethod || 'delivery';
+  const isPickup = isPickupDeliveryMethod(method);
+  const freeThreshold =
+    config?.freeShipThreshold && Number(config.freeShipThreshold) > 0
+      ? Number(config.freeShipThreshold)
+      : 2000000;
+  const freeShip = getFreeShipProgress(order.subtotal, freeThreshold);
+
   const lines: string[] = [
     `ĐƠN ĐẶT ĐỒ TẾT 2027 - #${order.id}`,
     `Khách hàng: ${order.customerName}`,
     `SĐT: ${order.customerPhone}`,
-    `Địa chỉ: ${order.customerAddress}`,
-    `Ngày giao: ${order.deliveryDateLunar} (${order.deliveryDateSolar}) - ${order.deliveryTimeSlot}`,
+    isPickup
+      ? `Hình thức: ${getDeliveryMethodLabel(method)} (giờ giấc thống nhất riêng với shop)`
+      : `Địa chỉ: ${order.customerAddress}`,
+    isPickup
+      ? `Ngày lấy dự kiến: ${order.deliveryDateLunar} (${order.deliveryDateSolar})`
+      : `Ngày giao: ${order.deliveryDateLunar} (${order.deliveryDateSolar}) - ${order.deliveryTimeSlot}`,
     `------------------------`,
   ];
 
@@ -134,7 +200,7 @@ export function formatTetBillForMessenger(
     const variantSuffix =
       item.variantLabel && !unitAlreadyHasVariant ? ` (${item.variantLabel})` : '';
     lines.push(
-      `- ${item.name}${variantSuffix} [${item.unit}]: ${item.qty} x ${formatMoneyPlain(item.unitPrice)} = ${formatMoneyPlain(item.lineTotal)}`
+      `- ${item.name}${variantSuffix} [${item.unit}]: ${formatDisplayQty(item.qty)} x ${formatMoneyPlain(item.unitPrice)} = ${formatMoneyPlain(item.lineTotal)}`
     );
     if (item.note) {
       lines.push(`  Ghi chú món: ${item.note}`);
@@ -142,28 +208,138 @@ export function formatTetBillForMessenger(
   }
 
   lines.push(`------------------------`);
-  lines.push(`Tổng đơn: ${formatMoneyPlain(order.subtotal)}`);
+  lines.push(`Tổng tiền hàng: ${formatMoneyPlain(order.subtotal)}`);
 
-  if (order.paymentPreference === 'full') {
-    lines.push(`Thanh toán: Chuyển khoản 100% (${formatMoneyPlain(order.depositAmount)})`);
-  } else if (order.paymentPreference === 'deposit' && order.depositAmount > 0) {
-    lines.push(`Tiền cọc: ${formatMoneyPlain(order.depositAmount)}`);
-    lines.push(`Còn lại khi nhận: ${formatMoneyPlain(Math.max(0, order.subtotal - order.depositAmount))}`);
+  if (freeShip.isFreeShip) {
+    lines.push(`Vận chuyển: Đủ điều kiện FREESHIP (đơn từ ${formatMoneyPlain(freeShip.threshold)})`);
   } else {
-    lines.push(`Thanh toán: Thu hộ khi nhận hàng (COD)`);
+    lines.push(
+      `Vận chuyển: Chưa gồm phí ship (cần mua thêm ${formatMoneyPlain(freeShip.remaining)} để freeship; 30k 5 quận nội thành cũ & Long Biên / 40k các quận còn lại, shop chốt riêng sau)`
+    );
   }
 
   if (order.note) {
     lines.push(`Ghi chú đơn: ${order.note}`);
   }
 
-  if (config?.bankAccount && order.paymentPreference !== 'cod' && order.depositAmount > 0) {
-    lines.push(
-      `CK: ${config.bankCode || 'NH'} ${config.bankAccount} (${config.bankAccountName || ''})`
-    );
+  return lines.join('\n');
+}
+
+export interface DailyCustomerSummaryRow {
+  lunar: string;
+  solar: string;
+  weekday: string;
+  note?: string;
+  orderCount: number;
+  uniqueCustomerCount: number;
+  deliveryCount: number;
+  pickupCount: number;
+  totalRevenue: number;
+  totalItemQty: number;
+}
+
+export function aggregateDailyCustomerSummary(
+  orders: TetPreorder[],
+  deliveryDates: TetDeliveryDateOption[]
+): DailyCustomerSummaryRow[] {
+  const dateMeta = new Map<string, { solar: string; weekday: string; note?: string; index: number }>();
+  (deliveryDates || []).forEach((d, idx) => {
+    dateMeta.set(d.lunar, {
+      solar: d.solar,
+      weekday: d.weekday,
+      note: d.note,
+      index: idx,
+    });
+  });
+
+  const bucket = new Map<
+    string,
+    {
+      solar: string;
+      orderCount: number;
+      customers: Set<string>;
+      deliveryCount: number;
+      pickupCount: number;
+      totalRevenue: number;
+      totalItemQty: number;
+    }
+  >();
+
+  for (const d of deliveryDates || []) {
+    bucket.set(d.lunar, {
+      solar: d.solar,
+      orderCount: 0,
+      customers: new Set<string>(),
+      deliveryCount: 0,
+      pickupCount: 0,
+      totalRevenue: 0,
+      totalItemQty: 0,
+    });
   }
 
-  return lines.join('\n');
+  for (const order of orders || []) {
+    if (!order || order.status === 'cancelled') continue;
+    const lunarKey = order.deliveryDateLunar || 'Chưa rõ';
+    let entry = bucket.get(lunarKey);
+    if (!entry) {
+      entry = {
+        solar: order.deliveryDateSolar || '',
+        orderCount: 0,
+        customers: new Set<string>(),
+        deliveryCount: 0,
+        pickupCount: 0,
+        totalRevenue: 0,
+        totalItemQty: 0,
+      };
+      bucket.set(lunarKey, entry);
+    }
+
+    entry.orderCount += 1;
+    const phoneDigits = normalizeVietnamesePhone(order.customerPhone || '').replace(/\D/g, '');
+    const custIdentity =
+      phoneDigits.length >= 8
+        ? phoneDigits
+        : removeVietnameseTones(String(order.customerName || order.id).trim()) || order.id;
+    entry.customers.add(custIdentity);
+
+    const isPickup =
+      isPickupDeliveryMethod(order.deliveryMethod) ||
+      String(order.customerAddress || '').toLowerCase().startsWith('tự qua lấy');
+    if (isPickup) {
+      entry.pickupCount += 1;
+    } else {
+      entry.deliveryCount += 1;
+    }
+
+    entry.totalRevenue += Math.round(Number(order.subtotal) || 0);
+    const qtySum = (order.items || []).reduce((s, it) => s + (Number(it.qty) || 0), 0);
+    entry.totalItemQty = Math.round((entry.totalItemQty + qtySum) * 10000) / 10000;
+  }
+
+  const rows: DailyCustomerSummaryRow[] = [];
+  for (const [lunar, entry] of bucket.entries()) {
+    const meta = dateMeta.get(lunar);
+    rows.push({
+      lunar,
+      solar: meta?.solar || entry.solar,
+      weekday: meta?.weekday || '',
+      note: meta?.note,
+      orderCount: entry.orderCount,
+      uniqueCustomerCount: entry.customers.size,
+      deliveryCount: entry.deliveryCount,
+      pickupCount: entry.pickupCount,
+      totalRevenue: entry.totalRevenue,
+      totalItemQty: entry.totalItemQty,
+    });
+  }
+
+  rows.sort((a, b) => {
+    const ia = dateMeta.get(a.lunar)?.index ?? 999;
+    const ib = dateMeta.get(b.lunar)?.index ?? 999;
+    return ia - ib || a.lunar.localeCompare(b.lunar, 'vi');
+  });
+
+  return rows;
 }
 
 export interface KitchenSummaryRow {
@@ -222,7 +398,8 @@ export function aggregateKitchenSummaryByDate(
 
 export function convertTetPreorderToPosOrderPayload(
   preorder: TetPreorder,
-  customerId: string
+  customerId: string,
+  linkedCustomer?: Customer
 ): Omit<Order, 'id' | 'createdAt'> {
   const orderItems: OrderItem[] = (preorder.items || []).map(it => {
     const baseName = it.variantLabel ? `${it.name} (${it.variantLabel})` : it.name;
@@ -263,15 +440,55 @@ export function convertTetPreorderToPosOrderPayload(
     debtAmount = total;
   }
 
-  const scheduleTag = `[TET 2027 - ${preorder.id}] Giao ${preorder.deliveryDateLunar} (${preorder.deliveryDateSolar}) - ${preorder.deliveryTimeSlot}`;
-  const noteParts = [scheduleTag, preorder.note].filter(Boolean);
+  const isPickup =
+    isPickupDeliveryMethod(preorder.deliveryMethod) ||
+    String(preorder.customerAddress || '').toLowerCase().startsWith('tự qua lấy');
+  const pickupLabel = isPickupDeliveryMethod(preorder.deliveryMethod)
+    ? getDeliveryMethodLabel(preorder.deliveryMethod)
+    : preorder.customerAddress;
+
+  const canonicalName = linkedCustomer?.name || preorder.customerName || 'Khách đặt Tết';
+  const preNameClean = removeVietnameseTones(String(preorder.customerName || '').trim());
+  const custNameClean = removeVietnameseTones(String(linkedCustomer?.name || '').trim());
+
+  let canonicalPhone = preorder.customerPhone || '';
+  let extraPhoneNote = '';
+  if (linkedCustomer) {
+    const matchesP1 = linkedCustomer.phone
+      ? isPhoneMatching(linkedCustomer.phone, preorder.customerPhone || '')
+      : false;
+    const matchesP2 = linkedCustomer.phone2
+      ? isPhoneMatching(linkedCustomer.phone2, preorder.customerPhone || '')
+      : false;
+    if (matchesP1 || matchesP2) {
+      canonicalPhone = normalizeVietnamesePhone(preorder.customerPhone || '') || preorder.customerPhone;
+    } else if (linkedCustomer.phone) {
+      canonicalPhone = linkedCustomer.phone;
+      if (preorder.customerPhone) {
+        extraPhoneNote = `SĐT đặt Tết: ${preorder.customerPhone}`;
+      }
+    }
+  }
+
+  const canonicalAddress = isPickup
+    ? linkedCustomer?.address || pickupLabel
+    : preorder.customerAddress || linkedCustomer?.address || '';
+
+  const scheduleTag = `[TET 2027 - ${preorder.id}] ${
+    isPickup ? `${pickupLabel.toUpperCase()} • ` : ''
+  }Giao ${preorder.deliveryDateLunar} (${preorder.deliveryDateSolar}) - ${preorder.deliveryTimeSlot}`;
+  const aliasTag =
+    linkedCustomer && preNameClean && custNameClean && preNameClean !== custNameClean
+      ? `Tên đặt Tết: ${preorder.customerName}`
+      : '';
+  const noteParts = [scheduleTag, aliasTag, extraPhoneNote, preorder.note].filter(Boolean);
 
   return {
-    customerId: customerId || 'KH01',
-    customerName: preorder.customerName || 'Khách đặt Tết',
-    customerPhone: preorder.customerPhone || '',
-    customerAddress: preorder.customerAddress || '',
-    orderType: 'delivery',
+    customerId: linkedCustomer?.id || customerId || 'KH01',
+    customerName: canonicalName,
+    customerPhone: canonicalPhone,
+    customerAddress: canonicalAddress,
+    orderType: isPickup ? 'direct' : 'delivery',
     status: 'preparing',
     items: orderItems,
     subtotal: total,
