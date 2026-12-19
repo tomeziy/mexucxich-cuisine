@@ -194,7 +194,7 @@ export const INITIAL_TET_MENU_2027: TetMenuItem[] = [
   makeItem(43, 'Phomai que', CAT_EURASIA, 'Hộp', 70, 80, '🧀', 'Phomai mozzarella kéo sợi béo ngậy bọc vỏ chiên xù giòn rụm.'),
   makeItem(
     44,
-    'Pizza chảo sâu size 16cm (4 vị: bò, gà, tôm, 4 cheeses)',
+    'Pizza chảo sâu size 16cm',
     CAT_EURASIA,
     'Cái',
     75,

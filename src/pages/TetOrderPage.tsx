@@ -1068,7 +1068,7 @@ export const TetOrderPage: React.FC = () => {
                         )}
                       </p>
                       <p className="text-xs text-slate-500">
-                        {formatDisplayQty(it.qty)} × {formatVND(it.unitPrice)} ({it.unit})
+                        {formatDisplayQty(it.qty)} × {formatVND(it.unitPrice)}
                       </p>
                       {it.note && <p className="text-xs text-amber-700 italic">Ghi chú: {it.note}</p>}
                     </div>

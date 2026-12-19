@@ -283,6 +283,20 @@ const PROJECT_ROOT = path.resolve('.');
   assert.ok(orderPageSrc.includes('handleRemoveOrderFromLocalHistory'), 'Must support removing bill from local history');
   assert.ok(orderPageSrc.includes('freeShipProgress'), 'Must display free-ship progress nudge');
 
+  const pizza = INITIAL_TET_MENU_2027.find(i => i.stt === 44);
+  assert.strictEqual(pizza?.name, 'Pizza chảo sâu size 16cm', 'STT 44 Pizza name must omit "(4 vị: ...)"');
+  assert.strictEqual(pizza?.variants?.length, 4, 'STT 44 Pizza must keep all 4 variants');
+
+  const billImageSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/utils/tetBillImage.ts'), 'utf8');
+  assert.ok(
+    !billImageSrc.includes('(${it.unit})'),
+    'tetBillImage.ts must omit parenthetical unit next to qty × unitPrice'
+  );
+  assert.ok(
+    !orderPageSrc.includes('{formatDisplayQty(it.qty)} × {formatVND(it.unitPrice)} ({it.unit})'),
+    'TetOrderPage.tsx Confirmed Bill must omit parenthetical unit next to qty × unitPrice'
+  );
+
   const adminPageSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/pages/TetAdminPage.tsx'), 'utf8');
   assert.ok(adminPageSrc.includes('CustomerCombobox'), 'TetAdminPage must embed CustomerCombobox');
   assert.ok(adminPageSrc.includes('aggregateDailyCustomerSummary'), 'TetAdminPage must compute daily customer stats');

@@ -125,7 +125,7 @@ export async function renderTetBillK80Image(
     const noteLines = it.note
       ? wrapText(mctx, `↳ ${it.note}`, 310, `italic 16px ${FONT_FAMILY}`)
       : [];
-    const subLine = `${formatDisplayQty(it.qty)} × ${formatVndPlain(it.unitPrice)} (${it.unit})`;
+    const subLine = `${formatDisplayQty(it.qty)} × ${formatVndPlain(it.unitPrice)}`;
     return {
       item: it,
       nameLines,

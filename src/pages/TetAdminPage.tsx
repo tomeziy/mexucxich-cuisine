@@ -248,7 +248,8 @@ export const TetAdminPage: React.FC = () => {
       menuItems.some(
         m =>
           Boolean(m.description && m.description.trim()) ||
-          (m.stt === 11 && (m.preorderPrice !== 160000 || m.tetPrice !== 170000))
+          (m.stt === 11 && (m.preorderPrice !== 160000 || m.tetPrice !== 170000)) ||
+          (m.stt === 44 && m.name.toLowerCase().includes('(4 vị:'))
       ),
     [menuItems]
   );
@@ -594,11 +595,15 @@ export const TetAdminPage: React.FC = () => {
     const mergedSeed = INITIAL_TET_MENU_2027.map(seed => {
       const existing = menuItems.find(m => m.id === seed.id);
       if (!existing) return seed;
-      // Preserve existing uploaded photos/custom edits, while ensuring clean descriptions & #11 updated price
+      // Preserve existing uploaded photos/custom edits, while ensuring clean descriptions, #11 price & #44 short name
       return {
         ...seed,
         ...existing,
         description: '',
+        name:
+          seed.stt === 44 && existing.name.toLowerCase().includes('(4 vị:')
+            ? seed.name
+            : existing.name,
         preorderPrice: seed.stt === 11 && existing.preorderPrice === 150000 ? 160000 : existing.preorderPrice,
         tetPrice: seed.stt === 11 && existing.tetPrice === 160000 ? 170000 : existing.tetPrice,
       };
