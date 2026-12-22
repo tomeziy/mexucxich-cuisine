@@ -49,6 +49,7 @@ import {
   deleteTetPreorderFromCloud,
   fetchAdminTetData,
   fetchAdminTetPreordersOnly,
+  reoptimizeLegacyTetDishImages,
   saveTetConfigToCloud,
   seedTetMenuToCloud,
   subscribeToTetPreordersRealtime,
@@ -63,7 +64,9 @@ import {
   copyTextReliable,
   getDeliveryMethodLabel,
   getEffectiveTetItemPrice,
+  getTetDishThumbnailUrl,
   isDecimalTetUnit,
+  isLegacyNonWebpTetStorageImage,
   isPickupDeliveryMethod,
 } from '../utils/tetOrder';
 import {
@@ -139,6 +142,12 @@ export const TetAdminPage: React.FC = () => {
   const [isUploadingImage, setIsUploadingImage] = useState<boolean>(false);
   const [uploadingDishId, setUploadingDishId] = useState<string>('');
   const [isUploadingLogo, setIsUploadingLogo] = useState<boolean>(false);
+  const [optimizeProgress, setOptimizeProgress] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
+  const [adminThumbFallback, setAdminThumbFallback] = useState<Record<string, boolean>>({});
+  const [adminImgFailed, setAdminImgFailed] = useState<Record<string, boolean>>({});
   const [newCategoryName, setNewCategoryName] = useState<string>('');
   const [renamingCategoryIdx, setRenamingCategoryIdx] = useState<number | null>(null);
   const [renamingCategoryValue, setRenamingCategoryValue] = useState<string>('');
@@ -846,7 +855,7 @@ export const TetAdminPage: React.FC = () => {
     if (!file) return;
     setIsUploadingLogo(true);
     try {
-      const res = await uploadTetDishImage(file, 'tet_brand_logo');
+      const res = await uploadTetDishImage(file, 'tet_brand_logo', { generateThumb: false });
       if (!res.success || !res.url) {
         showToast(res.error || 'Không upload được Logo Tết lên Supabase Storage!');
         return;
@@ -859,6 +868,36 @@ export const TetAdminPage: React.FC = () => {
     } finally {
       setIsUploadingLogo(false);
     }
+  };
+
+  const legacyImageCount = useMemo(
+    () => menuItems.filter(m => isLegacyNonWebpTetStorageImage(m.imageUrl)).length,
+    [menuItems]
+  );
+
+  const handleOptimizeLegacyImages = async () => {
+    if (legacyImageCount === 0 || optimizeProgress) return;
+    if (
+      !window.confirm(
+        `Chuyển đổi ${legacyImageCount} ảnh cũ (.jpg) sang WebP siêu nhẹ + tạo thêm bản thumbnail 240px cho danh sách?\n\nẢnh gốc trên web được giữ nguyên chất lượng xem to và tự xóa file .jpg cũ sau khi lưu xong.`
+      )
+    ) {
+      return;
+    }
+    setOptimizeProgress({ current: 0, total: legacyImageCount });
+    const res = await reoptimizeLegacyTetDishImages(menuItems, ({ current, total }) => {
+      setOptimizeProgress({ current, total });
+    });
+    setMenuItems(res.updatedItems);
+    setAdminThumbFallback({});
+    setAdminImgFailed({});
+    setOptimizeProgress(null);
+    const savedMb = (res.savedKB / 1024).toFixed(2);
+    showToast(
+      `Đã tối ưu ${res.processed}/${legacyImageCount} ảnh sang WebP + Thumbnail (giảm ~${savedMb} MB${
+        res.failed > 0 ? `, lỗi ${res.failed}` : ''
+      })!`
+    );
   };
 
   return (
@@ -1618,6 +1657,21 @@ export const TetAdminPage: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {legacyImageCount > 0 && (
+                <button
+                  type="button"
+                  onClick={handleOptimizeLegacyImages}
+                  disabled={Boolean(optimizeProgress) || isSaving}
+                  className="px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white font-extrabold text-xs flex items-center gap-1.5 shadow-xs"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${optimizeProgress ? 'animate-spin' : ''}`} />
+                  <span>
+                    {optimizeProgress
+                      ? `Đang tối ưu ${optimizeProgress.current}/${optimizeProgress.total}...`
+                      : `Tối ưu ${legacyImageCount} ảnh sang WebP`}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={handleSeedAll79Items}
@@ -1665,8 +1719,28 @@ export const TetAdminPage: React.FC = () => {
                   className="w-16 h-16 rounded-xl bg-amber-50 border border-amber-200 shrink-0 overflow-hidden flex items-center justify-center relative cursor-pointer group"
                   title="Chạm để thay ảnh món này ngay lập tức"
                 >
-                  {dish.imageUrl ? (
-                    <img src={dish.imageUrl} alt={dish.name} className="w-full h-full object-cover" />
+                  {dish.imageUrl && !adminImgFailed[dish.id] ? (
+                    <img
+                      src={
+                        adminThumbFallback[dish.id]
+                          ? dish.imageUrl
+                          : getTetDishThumbnailUrl(dish.imageUrl)
+                      }
+                      alt={dish.name}
+                      width={64}
+                      height={64}
+                      loading="lazy"
+                      decoding="async"
+                      onError={() => {
+                        const thumbUrl = getTetDishThumbnailUrl(dish.imageUrl);
+                        if (!adminThumbFallback[dish.id] && thumbUrl !== dish.imageUrl) {
+                          setAdminThumbFallback(prev => ({ ...prev, [dish.id]: true }));
+                        } else {
+                          setAdminImgFailed(prev => ({ ...prev, [dish.id]: true }));
+                        }
+                      }}
+                      className="w-full h-full object-cover"
+                    />
                   ) : (
                     <span className="text-2xl">{dish.emoji || '🧧'}</span>
                   )}
@@ -1957,8 +2031,12 @@ export const TetAdminPage: React.FC = () => {
                 <div className="flex items-center gap-3 min-w-0">
                   <div className="w-14 h-14 rounded-xl border-2 border-amber-400 bg-red-900 overflow-hidden shrink-0 flex items-center justify-center">
                     <img
-                      src={(config.logoUrl || '').trim() || `${(import.meta as any).env?.BASE_URL || '/'}tet-logo.png`}
+                      src={(config.logoUrl || '').trim() || `${(import.meta as any).env?.BASE_URL || '/'}tet-logo.webp`}
                       alt="Logo Tết"
+                      width={56}
+                      height={56}
+                      loading="lazy"
+                      decoding="async"
                       className="w-full h-full object-cover"
                     />
                   </div>

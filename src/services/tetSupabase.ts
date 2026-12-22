@@ -1,7 +1,7 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import type { TetDeliveryMethod, TetMenuItem, TetPreorder, TetPreorderItem, TetStoreConfig } from '../types/tet.ts';
 import { DEFAULT_TET_CONFIG, INITIAL_TET_MENU_2027 } from '../data/tetMenu2027.ts';
-import { generateTetOrderCode } from '../utils/tetOrder.ts';
+import { generateTetOrderCode, isLegacyNonWebpTetStorageImage } from '../utils/tetOrder.ts';
 import {
   DEFAULT_SUPABASE_ANON_KEY,
   DEFAULT_SUPABASE_URL,
@@ -1012,40 +1012,92 @@ export async function deleteTetPreorderFromCloud(id: string): Promise<{ success:
 }
 
 /**
- * Compress an image file client-side to max 800px JPEG, then upload strictly to Supabase Storage `tet-menu-images`.
- * Refuses to store heavy Base64 data URLs inside the database so mobile 4G loading stays fast and within Supabase egress limits.
+ * Compress an image file/blob client-side to WebP (800px full + optional 240px list thumbnail),
+ * falling back to JPEG only on older browsers without Canvas WebP encoding.
+ * Uploads strictly to Supabase Storage `tet-menu-images` with 1-year immutable caching.
  */
 export async function uploadTetDishImage(
-  file: File,
-  itemId: string
-): Promise<{ success: boolean; url?: string; error?: string }> {
+  file: File | Blob,
+  itemId: string,
+  options?: { generateThumb?: boolean }
+): Promise<{
+  success: boolean;
+  url?: string;
+  thumbUrl?: string;
+  fullBytes?: number;
+  thumbBytes?: number;
+  error?: string;
+}> {
   const client = getSupabaseClient();
   if (!client) {
     return { success: false, error: 'Chưa kết nối được Supabase.' };
   }
 
   try {
-    const compressedDataUrl = await compressImageToJpegDataUrl(file, 800, 0.8);
+    const generateThumb = options?.generateThumb !== false;
+    const ts = Date.now();
+    const img = await loadImageFromBlob(file);
+
+    const fullEncoded = encodeResizedImage(img, 800, 0.78);
+    const fullExt = fullEncoded.mimeType === 'image/webp' ? 'webp' : 'jpg';
+    const fullPath = `dishes/${itemId}_${ts}.${fullExt}`;
+    const fullBlob = dataUrlToBlob(fullEncoded.dataUrl, fullEncoded.mimeType);
+
+    let thumbPath = '';
+    let thumbBlob: Blob | null = null;
+    if (generateThumb && fullEncoded.mimeType === 'image/webp') {
+      const thumbEncoded = encodeResizedImage(img, 240, 0.72);
+      if (thumbEncoded.mimeType === 'image/webp') {
+        thumbPath = `dishes/${itemId}_${ts}_thumb.webp`;
+        thumbBlob = dataUrlToBlob(thumbEncoded.dataUrl, 'image/webp');
+      }
+    }
+
     await ensureSupabaseJwtSession();
-    const res = await fetch(compressedDataUrl);
-    const blob = await res.blob();
-    const filePath = `dishes/${itemId}_${Date.now()}.jpg`;
-    const { error } = await client.storage.from('tet-menu-images').upload(filePath, blob, {
-      contentType: 'image/jpeg',
-      cacheControl: '31536000',
-      upsert: true,
-    });
-    if (error) {
+
+    const uploadTasks: Array<Promise<{ error: any }>> = [
+      client.storage.from('tet-menu-images').upload(fullPath, fullBlob, {
+        contentType: fullEncoded.mimeType,
+        cacheControl: '31536000',
+        upsert: true,
+      }),
+    ];
+    if (thumbPath && thumbBlob) {
+      uploadTasks.push(
+        client.storage.from('tet-menu-images').upload(thumbPath, thumbBlob, {
+          contentType: 'image/webp',
+          cacheControl: '31536000',
+          upsert: true,
+        })
+      );
+    }
+
+    const results = await Promise.all(uploadTasks);
+    const fullUploadError = results[0]?.error;
+    if (fullUploadError) {
       return {
         success: false,
-        error: `Upload Storage thất bại (${error.message}). Hãy chắc chắn bạn đã chạy SQL tạo bucket "tet-menu-images" và đang đăng nhập đúng phiên.`,
+        error: `Upload Storage thất bại (${fullUploadError.message}). Hãy chắc chắn bạn đã chạy SQL tạo bucket "tet-menu-images" và đang đăng nhập đúng phiên.`,
       };
     }
-    const { data: pubData } = client.storage.from('tet-menu-images').getPublicUrl(filePath);
-    if (pubData?.publicUrl) {
-      return { success: true, url: pubData.publicUrl };
+
+    const { data: pubData } = client.storage.from('tet-menu-images').getPublicUrl(fullPath);
+    if (!pubData?.publicUrl) {
+      return { success: false, error: 'Không lấy được URL công khai từ Supabase Storage.' };
     }
-    return { success: false, error: 'Không lấy được URL công khai từ Supabase Storage.' };
+
+    let thumbUrl: string | undefined;
+    if (thumbPath && results[1] && !results[1].error) {
+      thumbUrl = client.storage.from('tet-menu-images').getPublicUrl(thumbPath).data?.publicUrl;
+    }
+
+    return {
+      success: true,
+      url: pubData.publicUrl,
+      thumbUrl,
+      fullBytes: fullBlob.size,
+      thumbBytes: thumbBlob?.size,
+    };
   } catch (e: any) {
     return {
       success: false,
@@ -1054,39 +1106,148 @@ export async function uploadTetDishImage(
   }
 }
 
-function compressImageToJpegDataUrl(file: File, maxDim = 800, quality = 0.8): Promise<string> {
+export async function reoptimizeLegacyTetDishImages(
+  items: TetMenuItem[],
+  onProgress?: (info: {
+    current: number;
+    total: number;
+    dishName: string;
+    savedKB: number;
+  }) => void
+): Promise<{
+  updatedItems: TetMenuItem[];
+  processed: number;
+  failed: number;
+  savedKB: number;
+}> {
+  const targets = items.filter(m => isLegacyNonWebpTetStorageImage(m.imageUrl));
+  if (targets.length === 0) {
+    return { updatedItems: items, processed: 0, failed: 0, savedKB: 0 };
+  }
+
+  const client = getSupabaseClient();
+  const updatedById = new Map<string, TetMenuItem>();
+  let processed = 0;
+  let failed = 0;
+  let totalSavedBytes = 0;
+
+  for (let i = 0; i < targets.length; i++) {
+    const dish = targets[i];
+    try {
+      const resp = await fetch(dish.imageUrl);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const oldBlob = await resp.blob();
+      const upRes = await uploadTetDishImage(oldBlob, dish.id, { generateThumb: true });
+      if (!upRes.success || !upRes.url) {
+        throw new Error(upRes.error || 'Upload failed');
+      }
+
+      const nextDish: TetMenuItem = {
+        ...dish,
+        imageUrl: upRes.url,
+        updatedAt: new Date().toISOString(),
+      };
+      const saveRes = await upsertTetMenuItemToCloud(nextDish);
+      if (!saveRes.success) {
+        throw new Error(saveRes.error || 'DB update failed');
+      }
+
+      updatedById.set(dish.id, nextDish);
+      processed += 1;
+      const deltaBytes = oldBlob.size - (upRes.fullBytes || 0);
+      totalSavedBytes += deltaBytes;
+
+      // Best-effort cleanup of replaced legacy JPEG path
+      const pathMatch = dish.imageUrl.match(
+        /\/storage\/v1\/object\/public\/tet-menu-images\/(.+?)(?:\?.*)?$/
+      );
+      if (client && pathMatch?.[1]) {
+        client.storage
+          .from('tet-menu-images')
+          .remove([decodeURIComponent(pathMatch[1])])
+          .catch(() => {
+            // non-critical cleanup
+          });
+      }
+    } catch (e) {
+      console.warn('reoptimizeLegacyTetDishImages failed for', dish.id, e);
+      failed += 1;
+    }
+
+    if (onProgress) {
+      onProgress({
+        current: i + 1,
+        total: targets.length,
+        dishName: dish.name,
+        savedKB: Math.round(totalSavedBytes / 1024),
+      });
+    }
+  }
+
+  return {
+    updatedItems: items.map(m => updatedById.get(m.id) || m),
+    processed,
+    failed,
+    savedKB: Math.round(totalSavedBytes / 1024),
+  };
+}
+
+function loadImageFromBlob(file: File | Blob): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
-      img.onload = () => {
-        let { width, height } = img;
-        if (width > maxDim || height > maxDim) {
-          if (width >= height) {
-            height = Math.round((height * maxDim) / width);
-            width = maxDim;
-          } else {
-            width = Math.round((width * maxDim) / height);
-            height = maxDim;
-          }
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(String(reader.result || ''));
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', quality));
-      };
+      img.onload = () => resolve(img);
       img.onerror = () => reject(new Error('Không đọc được file ảnh'));
       img.src = String(reader.result || '');
     };
     reader.onerror = () => reject(new Error('Không thể đọc file ảnh'));
     reader.readAsDataURL(file);
   });
+}
+
+function encodeResizedImage(
+  img: HTMLImageElement,
+  maxDim = 800,
+  quality = 0.78
+): { dataUrl: string; mimeType: 'image/webp' | 'image/jpeg' } {
+  let width = img.naturalWidth || img.width;
+  let height = img.naturalHeight || img.height;
+  if (width > maxDim || height > maxDim) {
+    if (width >= height) {
+      height = Math.max(1, Math.round((height * maxDim) / width));
+      width = maxDim;
+    } else {
+      width = Math.max(1, Math.round((width * maxDim) / height));
+      height = maxDim;
+    }
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Không khởi tạo được bộ nén ảnh trình duyệt.');
+  }
+  ctx.drawImage(img, 0, 0, width, height);
+
+  const webpDataUrl = canvas.toDataURL('image/webp', quality);
+  if (webpDataUrl.startsWith('data:image/webp')) {
+    return { dataUrl: webpDataUrl, mimeType: 'image/webp' };
+  }
+  return { dataUrl: canvas.toDataURL('image/jpeg', Math.min(0.85, quality + 0.02)), mimeType: 'image/jpeg' };
+}
+
+function dataUrlToBlob(dataUrl: string, fallbackMime: string): Blob {
+  const parts = dataUrl.split(',');
+  const mimeMatch = parts[0]?.match(/:(.*?);/);
+  const mime = mimeMatch ? mimeMatch[1] : fallbackMime;
+  const binary = atob(parts[1] || '');
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
 }
 
 export function subscribeToTetPreordersRealtime(onChange: () => void): () => void {

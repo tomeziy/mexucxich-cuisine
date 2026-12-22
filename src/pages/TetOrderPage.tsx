@@ -47,6 +47,7 @@ import {
   getDeliveryMethodLabel,
   getEffectiveTetItemPrice,
   getFreeShipProgress,
+  getTetDishThumbnailUrl,
   isDecimalTetUnit,
   isPickupDeliveryMethod,
 } from '../utils/tetOrder';
@@ -283,6 +284,9 @@ export const TetOrderPage: React.FC = () => {
   const [copiedField, setCopiedField] = useState<string>('');
   const [showPlainBillText, setShowPlainBillText] = useState<boolean>(false);
   const [logoLoadError, setLogoLoadError] = useState<boolean>(false);
+  const [logoPngFallback, setLogoPngFallback] = useState<boolean>(false);
+  const [thumbFallbackKeys, setThumbFallbackKeys] = useState<Record<string, boolean>>({});
+  const [failedImageKeys, setFailedImageKeys] = useState<Record<string, boolean>>({});
   const [editingOrderMeta, setEditingOrderMeta] = useState<{
     id: string;
     editToken: string;
@@ -293,16 +297,21 @@ export const TetOrderPage: React.FC = () => {
   const [isCancelling, setIsCancelling] = useState<boolean>(false);
   const [cancelFeedback, setCancelFeedback] = useState<string>('');
 
+  const baseUrl = useMemo(() => {
+    const base = (import.meta as any).env?.BASE_URL || '/';
+    return base.endsWith('/') ? base : `${base}/`;
+  }, []);
+
   const resolvedLogoUrl = useMemo(() => {
     const custom = (config.logoUrl || '').trim();
     if (custom) return custom;
-    const base = (import.meta as any).env?.BASE_URL || '/';
-    return `${base.endsWith('/') ? base : `${base}/`}tet-logo.png`;
-  }, [config.logoUrl]);
+    return `${baseUrl}${logoPngFallback ? 'tet-logo.png' : 'tet-logo.webp'}`;
+  }, [config.logoUrl, baseUrl, logoPngFallback]);
 
   useEffect(() => {
     setLogoLoadError(false);
-  }, [resolvedLogoUrl]);
+    setLogoPngFallback(false);
+  }, [config.logoUrl]);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -1244,7 +1253,17 @@ export const TetOrderPage: React.FC = () => {
                   <img
                     src={resolvedLogoUrl}
                     alt="Logo Tết Mexucxich Cuisine"
-                    onError={() => setLogoLoadError(true)}
+                    width={64}
+                    height={64}
+                    decoding="async"
+                    fetchPriority="high"
+                    onError={() => {
+                      if (!config.logoUrl && !logoPngFallback) {
+                        setLogoPngFallback(true);
+                      } else {
+                        setLogoLoadError(true);
+                      }
+                    }}
                     className="w-full h-full object-cover"
                   />
                 ) : (
@@ -1426,12 +1445,27 @@ export const TetOrderPage: React.FC = () => {
                               className="w-20 h-20 sm:w-24 sm:h-24 rounded-xl bg-gradient-to-br from-amber-50 to-red-50 border border-amber-200/70 shrink-0 overflow-hidden flex items-center justify-center relative group"
                               title="Bấm để xem ảnh & thêm ghi chú món"
                             >
-                              {dish.imageUrl ? (
+                              {dish.imageUrl && !failedImageKeys[dish.id] ? (
                                 <img
-                                  src={dish.imageUrl}
+                                  src={
+                                    thumbFallbackKeys[dish.id]
+                                      ? dish.imageUrl
+                                      : getTetDishThumbnailUrl(dish.imageUrl)
+                                  }
                                   alt={dish.name}
-                                  className="w-full h-full object-cover group-hover:scale-105 transition"
+                                  width={96}
+                                  height={96}
+                                  decoding="async"
                                   loading="lazy"
+                                  onError={() => {
+                                    const thumbUrl = getTetDishThumbnailUrl(dish.imageUrl);
+                                    if (!thumbFallbackKeys[dish.id] && thumbUrl !== dish.imageUrl) {
+                                      setThumbFallbackKeys(prev => ({ ...prev, [dish.id]: true }));
+                                    } else {
+                                      setFailedImageKeys(prev => ({ ...prev, [dish.id]: true }));
+                                    }
+                                  }}
+                                  className="w-full h-full object-cover group-hover:scale-105 transition"
                                 />
                               ) : (
                                 <span className="text-3xl sm:text-4xl">{dish.emoji || '🧧'}</span>
@@ -1946,12 +1980,16 @@ export const TetOrderPage: React.FC = () => {
             className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl overflow-hidden shadow-2xl max-h-[90vh] flex flex-col"
             onClick={e => e.stopPropagation()}
           >
-            <div className="relative h-52 sm:h-60 bg-gradient-to-br from-amber-50 to-red-100 flex items-center justify-center shrink-0">
-              {activeDish.imageUrl ? (
+            <div className="relative h-64 sm:h-72 bg-gradient-to-br from-amber-50 via-stone-100 to-red-50 flex items-center justify-center shrink-0 p-2">
+              {activeDish.imageUrl && !failedImageKeys[`modal_${activeDish.id}`] ? (
                 <img
                   src={activeDish.imageUrl}
                   alt={activeDish.name}
-                  className="w-full h-full object-cover"
+                  decoding="async"
+                  onError={() =>
+                    setFailedImageKeys(prev => ({ ...prev, [`modal_${activeDish.id}`]: true }))
+                  }
+                  className="max-w-full max-h-full w-auto h-auto object-contain rounded-lg"
                 />
               ) : (
                 <span className="text-7xl">{activeDish.emoji || '🧧'}</span>

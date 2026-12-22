@@ -9,7 +9,9 @@ import {
   generateTetEditToken,
   getDeliveryMethodLabel,
   getFreeShipProgress,
+  getTetDishThumbnailUrl,
   isDecimalTetUnit,
+  isLegacyNonWebpTetStorageImage,
 } from '../src/utils/tetOrder.ts';
 import { analyzeCustomerFieldDiffs, resolveTetPreorderCustomer } from '../src/utils/tetCustomerMatcher.ts';
 
@@ -297,7 +299,33 @@ const PROJECT_ROOT = path.resolve('.');
     'TetOrderPage.tsx Confirmed Bill must omit parenthetical unit next to qty × unitPrice'
   );
 
+  // Image optimization & display contracts
+  const sampleWebp = 'https://lfbrlicpptedjypryswo.supabase.co/storage/v1/object/public/tet-menu-images/dishes/TET_54_12345.webp';
+  const sampleThumb = 'https://lfbrlicpptedjypryswo.supabase.co/storage/v1/object/public/tet-menu-images/dishes/TET_54_12345_thumb.webp';
+  const sampleJpg = 'https://lfbrlicpptedjypryswo.supabase.co/storage/v1/object/public/tet-menu-images/dishes/TET_54_12345.jpg';
+  const sampleExt = 'https://example.com/photo.webp';
+  assert.strictEqual(getTetDishThumbnailUrl(sampleWebp), sampleThumb);
+  assert.strictEqual(getTetDishThumbnailUrl(sampleThumb), sampleThumb, 'Must not double-append _thumb');
+  assert.strictEqual(getTetDishThumbnailUrl(sampleJpg), sampleJpg, 'Legacy JPG must stay unchanged');
+  assert.strictEqual(getTetDishThumbnailUrl(sampleExt), sampleExt, 'External URL must stay unchanged');
+  assert.strictEqual(isLegacyNonWebpTetStorageImage(sampleJpg), true);
+  assert.strictEqual(isLegacyNonWebpTetStorageImage(sampleWebp), false);
+  assert.strictEqual(isLegacyNonWebpTetStorageImage(sampleExt), false);
+
   const adminPageSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/pages/TetAdminPage.tsx'), 'utf8');
+  assert.ok(orderPageSrc.includes('object-contain'), 'TetOrderPage modal must use object-contain to prevent portrait cropping');
+  assert.ok(orderPageSrc.includes('getTetDishThumbnailUrl') && orderPageSrc.includes('decoding="async"'), 'TetOrderPage list cards must use thumbnails & async decoding');
+  assert.ok(orderPageSrc.includes('tet-logo.webp'), 'TetOrderPage header must default to optimized tet-logo.webp');
+  assert.ok(
+    adminPageSrc.includes('loading="lazy"') &&
+      adminPageSrc.includes('decoding="async"') &&
+      adminPageSrc.includes('reoptimizeLegacyTetDishImages'),
+    'TetAdminPage must lazy-load thumbnails and expose batch WebP re-optimizer'
+  );
+  assert.ok(fs.existsSync(path.join(PROJECT_ROOT, 'public/tet-logo.webp')), 'public/tet-logo.webp must exist');
+  const logoPngBytes = fs.statSync(path.join(PROJECT_ROOT, 'public/tet-logo.png')).size;
+  assert.ok(logoPngBytes < 120 * 1024, `public/tet-logo.png must be compressed < 120 KB (got ${Math.round(logoPngBytes / 1024)} KB)`);
+
   assert.ok(adminPageSrc.includes('CustomerCombobox'), 'TetAdminPage must embed CustomerCombobox');
   assert.ok(adminPageSrc.includes('aggregateDailyCustomerSummary'), 'TetAdminPage must compute daily customer stats');
   assert.ok(adminPageSrc.includes('handleQuickDishImageUpload'), 'TetAdminPage must provide 1-tap dish image upload');

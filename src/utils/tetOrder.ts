@@ -60,6 +60,23 @@ export function generateTetEditToken(): string {
   return token;
 }
 
+export function getTetDishThumbnailUrl(imageUrl: string): string {
+  const clean = String(imageUrl || '').trim();
+  if (!clean) return '';
+  if (!clean.includes('/tet-menu-images/dishes/')) return clean;
+  if (/_thumb\.webp(\?.*)?$/i.test(clean)) return clean;
+  if (/\.webp(\?.*)?$/i.test(clean)) {
+    return clean.replace(/\.webp(\?.*)?$/i, '_thumb.webp$1');
+  }
+  return clean;
+}
+
+export function isLegacyNonWebpTetStorageImage(imageUrl: string): boolean {
+  const clean = String(imageUrl || '').trim();
+  if (!clean.includes('/tet-menu-images/dishes/')) return false;
+  return !/\.webp(\?.*)?$/i.test(clean);
+}
+
 export function getEffectiveTetItemPrice(
   item: Pick<TetMenuItem, 'preorderPrice' | 'tetPrice' | 'variants'>,
   tier: TetPriceTier,
