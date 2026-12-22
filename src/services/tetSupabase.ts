@@ -973,6 +973,7 @@ export async function updateTetPreorderInCloud(
   const client = getSupabaseClient();
   if (!client) return { success: false, error: 'Chưa kết nối Supabase' };
   await ensureSupabaseJwtSession();
+  markLocalTetPreorderMutation(id);
 
   const dbPatch: Record<string, any> = { updated_at: new Date().toISOString() };
   if (patch.status !== undefined) dbPatch.status = patch.status;
@@ -1006,6 +1007,7 @@ export async function deleteTetPreorderFromCloud(id: string): Promise<{ success:
   const client = getSupabaseClient();
   if (!client) return { success: false, error: 'Chưa kết nối Supabase' };
   await ensureSupabaseJwtSession();
+  markLocalTetPreorderMutation(id);
   const { error } = await client.from('tet_preorders').delete().eq('id', id);
   if (error) return { success: false, error: error.message };
   return { success: true };
@@ -1250,16 +1252,52 @@ function dataUrlToBlob(dataUrl: string, fallbackMime: string): Blob {
   return new Blob([bytes], { type: mime });
 }
 
-export function subscribeToTetPreordersRealtime(onChange: () => void): () => void {
+const recentLocalMutations = new Map<string, number>();
+
+export function markLocalTetPreorderMutation(orderId: string): void {
+  if (!orderId) return;
+  const now = Date.now();
+  recentLocalMutations.set(orderId, now);
+  // Prune entries older than 10 seconds
+  for (const [k, ts] of recentLocalMutations.entries()) {
+    if (now - ts > 10000) recentLocalMutations.delete(k);
+  }
+}
+
+export function isLocalTetPreorderMutation(orderId: string, ttlMs = 6000): boolean {
+  const ts = recentLocalMutations.get(orderId);
+  if (!ts) return false;
+  if (Date.now() - ts > ttlMs) {
+    recentLocalMutations.delete(orderId);
+    return false;
+  }
+  return true;
+}
+
+export interface TetPreorderRealtimePayload {
+  eventType: string;
+  newRow?: Record<string, any> | null;
+  oldRow?: Record<string, any> | null;
+}
+
+export function subscribeToTetPreordersRealtime(
+  onChange: (payload?: TetPreorderRealtimePayload) => void,
+  channelSuffix = 'default'
+): () => void {
   const client = getSupabaseClient();
   if (!client) return () => {};
   try {
     const channel = client
-      .channel('mxc-tet-preorders-realtime')
+      .channel(`mxc-tet-preorders-realtime-${channelSuffix}`)
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'tet_preorders' },
-        () => onChange()
+        (payload: any) =>
+          onChange({
+            eventType: String(payload?.eventType || ''),
+            newRow: payload?.new || null,
+            oldRow: payload?.old || null,
+          })
       )
       .subscribe();
     return () => {

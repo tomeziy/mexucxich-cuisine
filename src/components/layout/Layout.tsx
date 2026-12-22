@@ -3,6 +3,7 @@ import { Outlet } from 'react-router-dom';
 import { Navbar } from './Navbar';
 import { Sidebar } from './Sidebar';
 import { MobileTabBar } from './MobileTabBar';
+import { TetRealtimeNotifier } from './TetRealtimeNotifier';
 import { AuthGateModal } from '../auth/AuthGateModal';
 import { useStore } from '../../context/StoreContext';
 
@@ -22,6 +23,7 @@ export const Layout: React.FC = () => {
             </main>
           </div>
           <MobileTabBar />
+          <TetRealtimeNotifier />
         </>
       )}
       <AuthGateModal isOpen={isMandatoryLock} isMandatoryLock={isMandatoryLock} />

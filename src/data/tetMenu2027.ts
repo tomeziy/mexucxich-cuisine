@@ -186,9 +186,9 @@ export const INITIAL_TET_MENU_2027: TetMenuItem[] = [
     ]
   ),
   makeItem(39, 'Xúc xích cốm', CAT_SNACK, 'Túi 500g', 110, 120, '🌭', 'Xúc xích tươi hòa quyện cùng cốm xanh dẻo thơm, các bé cực kỳ yêu thích.'),
-  makeItem(40, 'Lườn ngỗng Nga hun khói', CAT_SNACK, 'Kg', 170, 180, '🍗', 'Lườn ngỗng Nga áp chảo giòn da, thịt hồng mềm mọng không bị khô.'),
+  makeItem(40, 'Salat rong biển Hàn Quốc', CAT_SNACK, 'Túi 1kg', 165, 170, '🥗', ''),
   makeItem(41, 'Pate Hải Phòng Khánh Nạp', CAT_SNACK, 'Hộp 500g', 110, 115, '🥪', 'Pate béo ngậy chuẩn vị Hải Phòng, kẹp bánh mì hoặc ăn cùng xôi cực ngon.'),
-  makeItem(42, 'Ức gà nấu chậm mix 5 vị', CAT_SNACK, 'Kg', 180, 190, '🥗', 'Ức gà sous-vide mềm ẩm 5 vị tiện lợi, tốt cho sức khỏe ngày Tết.'),
+  makeItem(42, 'Ức gà nấu chậm mix 5 vị', CAT_SNACK, 'Set 1kg', 180, 190, '🥗', ''),
 
   // MÓN ÂU – Á (43–53)
   makeItem(43, 'Phomai que', CAT_EURASIA, 'Hộp', 70, 80, '🧀', 'Phomai mozzarella kéo sợi béo ngậy bọc vỏ chiên xù giòn rụm.'),

@@ -30,6 +30,8 @@ import {
   ArrowUp,
   ArrowDown,
   Users,
+  Bell,
+  BellOff,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import type { Customer, Order } from '../types';
@@ -74,6 +76,11 @@ import {
   resolveTetPreorderCustomer,
 } from '../utils/tetCustomerMatcher';
 import { downloadTetBillImage, renderTetBillK80Image } from '../utils/tetBillImage';
+import {
+  isTetSoundMuted,
+  playTingTingSound,
+  setTetSoundMuted,
+} from '../utils/tetNotificationSound';
 import { formatDisplayQty, formatVND, parseQuantity } from '../utils/format';
 import { removeVietnameseTones } from '../utils/vietnamese';
 import { normalizeVietnamesePhone } from '../utils/excel';
@@ -123,6 +130,7 @@ export const TetAdminPage: React.FC = () => {
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [toastMsg, setToastMsg] = useState<string>('');
   const [copiedId, setCopiedId] = useState<string>('');
+  const [soundMuted, setSoundMuted] = useState<boolean>(() => isTetSoundMuted());
 
   // Orders filter, customer resolution drafts & owner edit modal
   const [orderSearch, setOrderSearch] = useState<string>('');
@@ -208,7 +216,7 @@ export const TetAdminPage: React.FC = () => {
       if (mounted && !error) {
         setPreorders(latestOrders);
       }
-    });
+    }, 'admin-page');
     return () => {
       mounted = false;
       unsub();
@@ -258,6 +266,8 @@ export const TetAdminPage: React.FC = () => {
         m =>
           Boolean(m.description && m.description.trim()) ||
           (m.stt === 11 && (m.preorderPrice !== 160000 || m.tetPrice !== 170000)) ||
+          (m.stt === 40 && removeVietnameseTones(m.name.toLowerCase()).includes('luon ngong')) ||
+          (m.stt === 42 && m.unit.trim().toLowerCase() === 'kg') ||
           (m.stt === 44 && m.name.toLowerCase().includes('(4 vị:'))
       ),
     [menuItems]
@@ -604,11 +614,24 @@ export const TetAdminPage: React.FC = () => {
     const mergedSeed = INITIAL_TET_MENU_2027.map(seed => {
       const existing = menuItems.find(m => m.id === seed.id);
       if (!existing) return seed;
-      // Preserve existing uploaded photos/custom edits, while ensuring clean descriptions, #11 price & #44 short name
+      // Replace legacy #40 Lườn ngỗng -> Salat rong biển Hàn Quốc (clear old photo so wrong image doesn't remain)
+      if (seed.stt === 40 && removeVietnameseTones(existing.name.toLowerCase()).includes('luon ngong')) {
+        return {
+          ...seed,
+          isActive: existing.isActive,
+          isSoldOut: existing.isSoldOut,
+          imageUrl: '',
+        };
+      }
+      // Preserve existing uploaded photos/custom edits, while ensuring clean descriptions, #11 price, #42 Set 1kg & #44 short name
       return {
         ...seed,
         ...existing,
         description: '',
+        unit:
+          seed.stt === 42 && existing.unit.trim().toLowerCase() === 'kg'
+            ? seed.unit
+            : existing.unit,
         name:
           seed.stt === 44 && existing.name.toLowerCase().includes('(4 vị:')
             ? seed.name
@@ -936,6 +959,48 @@ export const TetAdminPage: React.FC = () => {
             <ExternalLink className="w-3.5 h-3.5" />
             <span>Mở trang khách</span>
           </a>
+
+          <button
+            type="button"
+            onClick={() => {
+              const nextMuted = !soundMuted;
+              setSoundMuted(nextMuted);
+              setTetSoundMuted(nextMuted);
+              if (!nextMuted) {
+                playTingTingSound('new', true);
+                if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+                  Notification.requestPermission().catch(() => {});
+                }
+                showToast('Đã bật chuông "Ting Ting" khi có đơn mới / sửa đơn!');
+              } else {
+                showToast('Đã tắt âm báo chuông.');
+              }
+            }}
+            className={`px-3 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 transition ${
+              soundMuted
+                ? 'bg-slate-900/40 hover:bg-slate-900/60 text-white/80'
+                : 'bg-emerald-500/90 hover:bg-emerald-500 text-white shadow-xs'
+            }`}
+            title="Bật/tắt tiếng Ting Ting khi có khách đặt hoặc sửa đơn"
+          >
+            {soundMuted ? <BellOff className="w-3.5 h-3.5" /> : <Bell className="w-3.5 h-3.5" />}
+            <span>{soundMuted ? 'Chuông: Tắt' : 'Chuông: Bật'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              playTingTingSound('new', true);
+              if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+                Notification.requestPermission().catch(() => {});
+              }
+              showToast('Ting Ting! Loa đã sẵn sàng báo đơn mới.');
+            }}
+            className="px-2.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold text-xs transition"
+            title="Bấm để nghe thử tiếng Ting Ting"
+          >
+            Thử chuông
+          </button>
 
           <button
             type="button"

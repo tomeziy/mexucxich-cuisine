@@ -12,9 +12,11 @@ import { isPhoneMatching, normalizeVietnamesePhone } from './excel.ts';
 import { removeVietnameseTones } from './vietnamese.ts';
 
 export function isDecimalTetUnit(unit: string, dishName?: string): boolean {
+  const cleanName = removeVietnameseTones(String(dishName || '').toLowerCase());
+  // Explicitly enforce whole-set (1kg integer) ordering for #42 Ức gà nấu chậm mix 5 vị
+  if (cleanName.includes('uc ga')) return false;
   const cleanUnit = String(unit || '').trim().toLowerCase();
   if (cleanUnit === 'kg') return true;
-  const cleanName = removeVietnameseTones(String(dishName || '').toLowerCase());
   return cleanName.includes('aukobe') || cleanName.includes('luon ngong');
 }
 

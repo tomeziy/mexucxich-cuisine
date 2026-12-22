@@ -14,6 +14,7 @@ import {
   isLegacyNonWebpTetStorageImage,
 } from '../src/utils/tetOrder.ts';
 import { analyzeCustomerFieldDiffs, resolveTetPreorderCustomer } from '../src/utils/tetCustomerMatcher.ts';
+import { classifyTetRealtimeEvent } from '../src/utils/tetNotificationSound.ts';
 
 console.log('--- RUNNING ADR-0027 TET 2027 UX, EDIT BILL, K80 IMAGE & CRM RESOLUTION TESTS ---');
 
@@ -24,14 +25,26 @@ const PROJECT_ROOT = path.resolve('.');
 // ============================================================================
 {
   const boAukobe = INITIAL_TET_MENU_2027.find(i => i.stt === 56);
-  const luonNgong = INITIAL_TET_MENU_2027.find(i => i.stt === 40);
+  const salatRongBien = INITIAL_TET_MENU_2027.find(i => i.stt === 40);
+  const ucGa = INITIAL_TET_MENU_2027.find(i => i.stt === 42);
   const gaMuoi = INITIAL_TET_MENU_2027.find(i => i.stt === 4);
 
   assert.ok(boAukobe && isDecimalTetUnit(boAukobe.unit, boAukobe.name), 'STT 56 Bo Aukobe must allow decimal kg');
-  assert.ok(luonNgong && isDecimalTetUnit(luonNgong.unit, luonNgong.name), 'STT 40 Luon ngong must allow decimal kg');
+  assert.ok(salatRongBien, 'STT 40 must exist');
+  assert.strictEqual(salatRongBien.name, 'Salat rong biển Hàn Quốc');
+  assert.strictEqual(salatRongBien.unit, 'Túi 1kg');
+  assert.strictEqual(salatRongBien.preorderPrice, 165000);
+  assert.strictEqual(salatRongBien.tetPrice, 170000);
+  assert.strictEqual(isDecimalTetUnit(salatRongBien.unit, salatRongBien.name), false, 'STT 40 Salat rong bien sells by whole Túi 1kg');
+
+  assert.ok(ucGa, 'STT 42 must exist');
+  assert.strictEqual(ucGa.unit, 'Set 1kg');
+  assert.strictEqual(isDecimalTetUnit(ucGa.unit, ucGa.name), false, 'STT 42 Uc ga must sell by whole Set 1kg');
+  assert.strictEqual(isDecimalTetUnit('Kg', ucGa.name), false, 'Even legacy Kg unit for Uc ga must force integer step 1');
+
   assert.ok(gaMuoi && !isDecimalTetUnit(gaMuoi.unit, gaMuoi.name), 'STT 4 Ga ri u muoi must step by integer');
   assert.strictEqual(Math.round(0.5 * boAukobe.preorderPrice), 192500);
-  assert.strictEqual(Math.round(1.2 * luonNgong.preorderPrice), 204000);
+  assert.strictEqual(Math.round(2 * salatRongBien.preorderPrice), 330000);
 
   const p1 = getFreeShipProgress(1800000, 2000000);
   assert.strictEqual(p1.isFreeShip, false);
@@ -330,6 +343,31 @@ const PROJECT_ROOT = path.resolve('.');
   assert.ok(adminPageSrc.includes('aggregateDailyCustomerSummary'), 'TetAdminPage must compute daily customer stats');
   assert.ok(adminPageSrc.includes('handleQuickDishImageUpload'), 'TetAdminPage must provide 1-tap dish image upload');
   assert.ok(adminPageSrc.includes('handleAddCategory'), 'TetAdminPage must allow dynamic categories');
+  assert.ok(adminPageSrc.includes('playTingTingSound') && adminPageSrc.includes("'admin-page'"), 'TetAdminPage must expose Ting Ting controls and unique Realtime channel');
+
+  const layoutSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/components/layout/Layout.tsx'), 'utf8');
+  assert.ok(layoutSrc.includes('TetRealtimeNotifier'), 'Layout.tsx must mount global TetRealtimeNotifier for all POS pages');
+
+  // Realtime event classifier checks (no false alarms on staff edits or push-to-POS)
+  assert.strictEqual(classifyTetRealtimeEvent('INSERT', { id: 'TET27-1' }, null, false), 'new');
+  assert.strictEqual(
+    classifyTetRealtimeEvent('UPDATE', { id: 'TET27-1', status: 'new', linked_pos_order_id: null }, { id: 'TET27-1', status: 'new', linked_pos_order_id: null }, false),
+    'updated'
+  );
+  assert.strictEqual(
+    classifyTetRealtimeEvent('UPDATE', { id: 'TET27-1', status: 'cancelled', linked_pos_order_id: null }, { id: 'TET27-1', status: 'new', linked_pos_order_id: null }, false),
+    'cancelled'
+  );
+  assert.strictEqual(
+    classifyTetRealtimeEvent('UPDATE', { id: 'TET27-1', status: 'new', linked_pos_order_id: null }, { id: 'TET27-1', status: 'new', linked_pos_order_id: null }, true),
+    null,
+    'Staff self-edit must suppress alert'
+  );
+  assert.strictEqual(
+    classifyTetRealtimeEvent('UPDATE', { id: 'TET27-1', status: 'pushed_to_pos', linked_pos_order_id: 'HD100' }, { id: 'TET27-1', status: 'confirmed', linked_pos_order_id: null }, false),
+    null,
+    'Pushing order to POS must suppress alert'
+  );
 
   console.log('PASS Block 4: Schema parity & UI contracts verified.');
 }
