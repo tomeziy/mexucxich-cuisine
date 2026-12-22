@@ -32,6 +32,9 @@ import {
   Users,
   Bell,
   BellOff,
+  Volume2,
+  SlidersHorizontal,
+  RotateCcw,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import type { Customer, Order } from '../types';
@@ -77,9 +80,16 @@ import {
 } from '../utils/tetCustomerMatcher';
 import { downloadTetBillImage, renderTetBillK80Image } from '../utils/tetBillImage';
 import {
-  isTetSoundMuted,
+  TET_SOUND_PRESETS,
+  getTetSoundSettings,
+  playSoundPreset,
   playTingTingSound,
-  setTetSoundMuted,
+  resetTetSoundSettings,
+  saveTetSoundSettings,
+  type TetRealtimeAlertKind,
+  type TetSoundPresetId,
+  type TetSoundSettings,
+  type TetSoundVolume,
 } from '../utils/tetNotificationSound';
 import { formatDisplayQty, formatVND, parseQuantity } from '../utils/format';
 import { removeVietnameseTones } from '../utils/vietnamese';
@@ -130,7 +140,11 @@ export const TetAdminPage: React.FC = () => {
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [toastMsg, setToastMsg] = useState<string>('');
   const [copiedId, setCopiedId] = useState<string>('');
-  const [soundMuted, setSoundMuted] = useState<boolean>(() => isTetSoundMuted());
+  const [soundSettings, setSoundSettings] = useState<TetSoundSettings>(() => getTetSoundSettings());
+  const [showSoundModal, setShowSoundModal] = useState<boolean>(false);
+  const [notifPermission, setNotifPermission] = useState<string>(() =>
+    typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
+  );
 
   // Orders filter, customer resolution drafts & owner edit modal
   const [orderSearch, setOrderSearch] = useState<string>('');
@@ -963,43 +977,40 @@ export const TetAdminPage: React.FC = () => {
           <button
             type="button"
             onClick={() => {
-              const nextMuted = !soundMuted;
-              setSoundMuted(nextMuted);
-              setTetSoundMuted(nextMuted);
+              const nextMuted = !soundSettings.muted;
+              const next = saveTetSoundSettings({ muted: nextMuted });
+              setSoundSettings(next);
               if (!nextMuted) {
                 playTingTingSound('new', true);
                 if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
-                  Notification.requestPermission().catch(() => {});
+                  Notification.requestPermission()
+                    .then(perm => setNotifPermission(perm))
+                    .catch(() => {});
                 }
-                showToast('Đã bật chuông "Ting Ting" khi có đơn mới / sửa đơn!');
+                showToast('Đã bật chuông báo đơn mới / sửa đơn / hủy đơn!');
               } else {
                 showToast('Đã tắt âm báo chuông.');
               }
             }}
             className={`px-3 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 transition ${
-              soundMuted
+              soundSettings.muted
                 ? 'bg-slate-900/40 hover:bg-slate-900/60 text-white/80'
                 : 'bg-emerald-500/90 hover:bg-emerald-500 text-white shadow-xs'
             }`}
-            title="Bật/tắt tiếng Ting Ting khi có khách đặt hoặc sửa đơn"
+            title="Bật/tắt âm báo khi có khách đặt, sửa hoặc hủy đơn"
           >
-            {soundMuted ? <BellOff className="w-3.5 h-3.5" /> : <Bell className="w-3.5 h-3.5" />}
-            <span>{soundMuted ? 'Chuông: Tắt' : 'Chuông: Bật'}</span>
+            {soundSettings.muted ? <BellOff className="w-3.5 h-3.5" /> : <Bell className="w-3.5 h-3.5" />}
+            <span>{soundSettings.muted ? 'Chuông: Tắt' : 'Chuông: Bật'}</span>
           </button>
 
           <button
             type="button"
-            onClick={() => {
-              playTingTingSound('new', true);
-              if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
-                Notification.requestPermission().catch(() => {});
-              }
-              showToast('Ting Ting! Loa đã sẵn sàng báo đơn mới.');
-            }}
-            className="px-2.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold text-xs transition"
-            title="Bấm để nghe thử tiếng Ting Ting"
+            onClick={() => setShowSoundModal(true)}
+            className="px-2.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold text-xs flex items-center gap-1.5 transition"
+            title="Chọn tiếng chuông riêng cho Đơn mới, Sửa đơn, Hủy đơn & chỉnh âm lượng"
           >
-            Thử chuông
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>Chọn chuông</span>
           </button>
 
           <button
@@ -2778,6 +2789,256 @@ export const TetAdminPage: React.FC = () => {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Sound Settings & Per-Event Chime Picker Modal */}
+      {showSoundModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-3 sm:p-4"
+          onClick={() => setShowSoundModal(false)}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-lg w-full max-h-[90vh] overflow-y-auto"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex items-start justify-between gap-3 bg-gradient-to-r from-red-50 to-amber-50 rounded-t-2xl">
+              <div className="flex items-start gap-2.5">
+                <div className="p-2 rounded-xl bg-red-700 text-white shrink-0">
+                  <Volume2 className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm sm:text-base font-black text-slate-900">
+                    Cài đặt chuông báo đơn Tết
+                  </h3>
+                  <p className="text-[11px] text-slate-600 mt-0.5">
+                    Chọn tiếng chuông riêng cho từng tình huống • Tự lưu trên máy này
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSoundModal(false)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-white hover:text-slate-900 transition"
+                aria-label="Đóng cài đặt chuông"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-4">
+              {/* Master Mute + Volume + Desktop Notification */}
+              <div className="space-y-3 bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-extrabold text-slate-900">Âm báo chuông</p>
+                    <p className="text-[11px] text-slate-500">
+                      Áp dụng cho mọi màn hình POS khi đang mở
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextMuted = !soundSettings.muted;
+                      const next = saveTetSoundSettings({ muted: nextMuted });
+                      setSoundSettings(next);
+                      if (!nextMuted) {
+                        playSoundPreset(next.sounds.new, next.volume);
+                      }
+                    }}
+                    className={`px-3 py-1.5 rounded-xl font-black text-xs flex items-center gap-1.5 transition ${
+                      soundSettings.muted
+                        ? 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                        : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                    }`}
+                  >
+                    {soundSettings.muted ? (
+                      <>
+                        <BellOff className="w-3.5 h-3.5" />
+                        <span>Đang tắt</span>
+                      </>
+                    ) : (
+                      <>
+                        <Bell className="w-3.5 h-3.5" />
+                        <span>Đang bật</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <p className="text-xs font-extrabold text-slate-900">Âm lượng chuông</p>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        { id: 'low', label: 'Nhỏ' },
+                        { id: 'medium', label: 'Vừa' },
+                        { id: 'high', label: 'To (Bếp ồn)' },
+                      ] as Array<{ id: TetSoundVolume; label: string }>
+                    ).map(opt => {
+                      const active = soundSettings.volume === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            const next = saveTetSoundSettings({ volume: opt.id });
+                            setSoundSettings(next);
+                            const samplePreset =
+                              next.sounds.new === 'silent' ? 'ting_ting' : next.sounds.new;
+                            playSoundPreset(samplePreset, opt.id);
+                          }}
+                          className={`py-2 px-2 rounded-xl text-xs font-extrabold border transition ${
+                            active
+                              ? 'bg-red-700 text-white border-red-700 shadow-xs'
+                              : 'bg-white text-slate-700 border-slate-200 hover:border-red-300 hover:bg-red-50/40'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200">
+                  <span className="text-[11px] font-bold text-slate-700">
+                    Thông báo nổi Chrome / Windows
+                  </span>
+                  {notifPermission === 'granted' ? (
+                    <span className="text-[11px] font-extrabold text-emerald-700 bg-emerald-100 px-2.5 py-1 rounded-full">
+                      Đã bật
+                    </span>
+                  ) : notifPermission === 'denied' ? (
+                    <span className="text-[11px] font-semibold text-rose-600">
+                      Đang bị trình duyệt chặn
+                    </span>
+                  ) : notifPermission === 'default' ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (typeof Notification !== 'undefined') {
+                          Notification.requestPermission()
+                            .then(perm => {
+                              setNotifPermission(perm);
+                              if (perm === 'granted') {
+                                showToast('Đã bật thông báo nổi Chrome / Windows!');
+                              }
+                            })
+                            .catch(() => {});
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-bold text-[11px] transition"
+                    >
+                      Bật thông báo nổi
+                    </button>
+                  ) : (
+                    <span className="text-[11px] text-slate-500">Không hỗ trợ</span>
+                  )}
+                </div>
+              </div>
+
+              {/* 3 Independent Per-Event Sound Rows */}
+              <div className="space-y-2.5">
+                {(
+                  [
+                    {
+                      kind: 'new' as TetRealtimeAlertKind,
+                      badge: 'Đơn mới',
+                      title: 'Khi có đơn đặt Tết mới',
+                      rowClass: 'border-emerald-200 bg-emerald-50/40',
+                      badgeClass: 'bg-emerald-600 text-white',
+                    },
+                    {
+                      kind: 'updated' as TetRealtimeAlertKind,
+                      badge: 'Sửa đơn',
+                      title: 'Khi khách sửa bill đặt Tết',
+                      rowClass: 'border-amber-200 bg-amber-50/50',
+                      badgeClass: 'bg-amber-500 text-white',
+                    },
+                    {
+                      kind: 'cancelled' as TetRealtimeAlertKind,
+                      badge: 'Hủy đơn',
+                      title: 'Khi khách hủy đơn đặt Tết',
+                      rowClass: 'border-rose-200 bg-rose-50/40',
+                      badgeClass: 'bg-rose-600 text-white',
+                    },
+                  ]
+                ).map(item => {
+                  const selectedPreset = soundSettings.sounds[item.kind];
+                  return (
+                    <div
+                      key={item.kind}
+                      className={`rounded-xl border p-3 space-y-2 ${item.rowClass}`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`text-[10px] font-black uppercase tracking-wide px-2 py-0.5 rounded-full ${item.badgeClass}`}
+                        >
+                          {item.badge}
+                        </span>
+                        <span className="text-xs font-extrabold text-slate-900">{item.title}</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <select
+                          value={selectedPreset}
+                          onChange={e => {
+                            const nextId = e.target.value as TetSoundPresetId;
+                            const next = saveTetSoundSettings({
+                              sounds: { [item.kind]: nextId },
+                            });
+                            setSoundSettings(next);
+                            if (nextId !== 'silent') {
+                              playSoundPreset(nextId, next.volume);
+                            }
+                          }}
+                          className="flex-1 min-w-0 px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-red-500"
+                        >
+                          {TET_SOUND_PRESETS.map(p => (
+                            <option key={p.id} value={p.id}>
+                              {p.label} — {p.description}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={selectedPreset === 'silent'}
+                          onClick={() => playSoundPreset(selectedPreset, soundSettings.volume)}
+                          className="px-3 py-2 rounded-xl bg-white border border-slate-300 hover:border-red-400 hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed text-slate-800 font-extrabold text-xs flex items-center gap-1 shrink-0 transition"
+                        >
+                          <Volume2 className="w-3.5 h-3.5 text-red-700" />
+                          <span>Nghe thử</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="px-4 sm:px-5 py-3 border-t border-slate-200 bg-slate-50 rounded-b-2xl flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const fresh = resetTetSoundSettings();
+                  setSoundSettings(fresh);
+                  playSoundPreset(fresh.sounds.new, fresh.volume);
+                  showToast('Đã khôi phục chuông mặc định.');
+                }}
+                className="px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-bold text-xs flex items-center gap-1.5 transition"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Mặc định</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSoundModal(false)}
+                className="px-5 py-2 rounded-xl bg-red-700 hover:bg-red-800 text-white font-black text-xs transition"
+              >
+                Xong
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

@@ -14,7 +14,16 @@ import {
   isLegacyNonWebpTetStorageImage,
 } from '../src/utils/tetOrder.ts';
 import { analyzeCustomerFieldDiffs, resolveTetPreorderCustomer } from '../src/utils/tetCustomerMatcher.ts';
-import { classifyTetRealtimeEvent } from '../src/utils/tetNotificationSound.ts';
+import {
+  DEFAULT_TET_SOUND_SETTINGS,
+  TET_SOUND_PRESETS,
+  classifyTetRealtimeEvent,
+  getTetSoundSettings,
+  isTetSoundMuted,
+  resetTetSoundSettings,
+  saveTetSoundSettings,
+  setTetSoundMuted,
+} from '../src/utils/tetNotificationSound.ts';
 
 console.log('--- RUNNING ADR-0027 TET 2027 UX, EDIT BILL, K80 IMAGE & CRM RESOLUTION TESTS ---');
 
@@ -344,6 +353,101 @@ const PROJECT_ROOT = path.resolve('.');
   assert.ok(adminPageSrc.includes('handleQuickDishImageUpload'), 'TetAdminPage must provide 1-tap dish image upload');
   assert.ok(adminPageSrc.includes('handleAddCategory'), 'TetAdminPage must allow dynamic categories');
   assert.ok(adminPageSrc.includes('playTingTingSound') && adminPageSrc.includes("'admin-page'"), 'TetAdminPage must expose Ting Ting controls and unique Realtime channel');
+  assert.ok(
+    adminPageSrc.includes('TET_SOUND_PRESETS') &&
+      adminPageSrc.includes('saveTetSoundSettings') &&
+      adminPageSrc.includes('playSoundPreset') &&
+      adminPageSrc.includes('showSoundModal'),
+    'TetAdminPage must integrate per-event sound picker modal'
+  );
+
+  // Per-event sound preset catalog & localStorage persistence checks
+  assert.ok(TET_SOUND_PRESETS.length >= 9, 'Must provide at least 9 sound presets including silent');
+  for (const requiredId of [
+    'ting_ting',
+    'shopee_3note',
+    'cash_register',
+    'iphone_tritone',
+    'double_alert',
+    'soft_cancel',
+    'silent',
+  ]) {
+    assert.ok(
+      TET_SOUND_PRESETS.some(p => p.id === requiredId),
+      `Sound preset catalog must include ${requiredId}`
+    );
+  }
+  assert.notStrictEqual(
+    DEFAULT_TET_SOUND_SETTINGS.sounds.new,
+    DEFAULT_TET_SOUND_SETTINGS.sounds.updated,
+    'Default new and updated sounds must differ'
+  );
+  assert.notStrictEqual(
+    DEFAULT_TET_SOUND_SETTINGS.sounds.new,
+    DEFAULT_TET_SOUND_SETTINGS.sounds.cancelled,
+    'Default new and cancelled sounds must differ'
+  );
+  assert.notStrictEqual(
+    DEFAULT_TET_SOUND_SETTINGS.sounds.updated,
+    DEFAULT_TET_SOUND_SETTINGS.sounds.cancelled,
+    'Default updated and cancelled sounds must differ'
+  );
+
+  const prevLocalStorage = globalThis.localStorage;
+  const memStore = new Map();
+  globalThis.localStorage = {
+    getItem: k => (memStore.has(k) ? memStore.get(k) : null),
+    setItem: (k, v) => {
+      memStore.set(String(k), String(v));
+    },
+    removeItem: k => {
+      memStore.delete(String(k));
+    },
+    clear: () => {
+      memStore.clear();
+    },
+    key: i => Array.from(memStore.keys())[i] ?? null,
+    get length() {
+      return memStore.size;
+    },
+  };
+  try {
+    const saved = saveTetSoundSettings({
+      volume: 'high',
+      sounds: { new: 'cash_register', updated: 'shopee_3note' },
+    });
+    assert.strictEqual(saved.volume, 'high');
+    assert.strictEqual(saved.sounds.new, 'cash_register');
+    assert.strictEqual(saved.sounds.updated, 'shopee_3note');
+    assert.strictEqual(saved.sounds.cancelled, DEFAULT_TET_SOUND_SETTINGS.sounds.cancelled);
+
+    const loaded = getTetSoundSettings();
+    assert.deepStrictEqual(loaded, saved, 'Sound settings must round-trip cleanly');
+
+    memStore.set(
+      'mxc_tet_sound_settings_v1',
+      JSON.stringify({
+        muted: false,
+        volume: 'mega_invalid',
+        sounds: { new: 'invalid_sound', updated: 'doorbell_dingdong', cancelled: 'broken' },
+      })
+    );
+    const sanitized = getTetSoundSettings();
+    assert.strictEqual(sanitized.volume, DEFAULT_TET_SOUND_SETTINGS.volume);
+    assert.strictEqual(sanitized.sounds.new, DEFAULT_TET_SOUND_SETTINGS.sounds.new);
+    assert.strictEqual(sanitized.sounds.updated, 'doorbell_dingdong');
+    assert.strictEqual(sanitized.sounds.cancelled, DEFAULT_TET_SOUND_SETTINGS.sounds.cancelled);
+
+    setTetSoundMuted(true);
+    assert.strictEqual(isTetSoundMuted(), true);
+    assert.strictEqual(getTetSoundSettings().muted, true);
+
+    const reset = resetTetSoundSettings();
+    assert.deepStrictEqual(reset, DEFAULT_TET_SOUND_SETTINGS);
+    assert.strictEqual(isTetSoundMuted(), false);
+  } finally {
+    globalThis.localStorage = prevLocalStorage;
+  }
 
   const layoutSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/components/layout/Layout.tsx'), 'utf8');
   assert.ok(layoutSrc.includes('TetRealtimeNotifier'), 'Layout.tsx must mount global TetRealtimeNotifier for all POS pages');
